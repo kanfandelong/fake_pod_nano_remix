@@ -14,21 +14,24 @@ CJK faces:
 - `font_data/cjk16.bin` — 16 px, 4 bpp, line height 20 / base line 5
 - `font_data/cjk24.bin` — 24 px, 2 bpp, line height 30 / base line 7
 
-The 16 px face covers ASCII, Latin-1, general punctuation, CJK punctuation, the
-full `0x4E00-0x9FFF` CJK Unified Ideographs range, and fullwidth forms (21,490
-code points), sourced from `SourceHanSansSC-Normal.otf` bundled with LVGL.
+The 16 px face covers ASCII, Latin-1, general punctuation, CJK punctuation,
+Hiragana, Katakana, Katakana Phonetic Extensions, CJK Extension A, the full
+`0x4E00-0x9FFF` CJK Unified Ideographs range, CJK Compatibility Ideographs and
+fullwidth/halfwidth forms (28,643 code points), sourced from
+`SourceHanSansSC-Normal.otf` bundled with LVGL.
 
-The 24 px face uses `assets/zh-cn.ttf` (`SDK_SC_Web Heavy`, 21,251 code
-points) for headings and large values. Its license is proprietary/HANYI; this
-is a local build choice and must be reviewed before redistributing the font
-partition. The 16 px body face remains SIL OFL Source Han Sans.
+The 24 px face uses `assets/zh-cn.ttf` (`SDK_SC_Web Heavy`, 21,456 code
+points) for headings and large values. It includes the common Japanese kana;
+its license is proprietary/HANYI, this is a local build choice and must be
+reviewed before redistributing the font partition. The 16 px body face remains
+SIL OFL Source Han Sans.
 
 The bitmap data is **never copied into RAM**. `pod_font_init()` memory-maps the
 partition and `pod_font_load_font()` returns a tiny `lv_font_t` whose glyph
 callbacks point directly at the flash-mapped glyph table. LVGL expands one
 glyph at a time into its normal A8 draw buffer, exactly like a built-in font.
-This keeps the 16 + 24 px pair at 6.14 MB of flash data inside the 8 MB
-partition (2.24 MB remains free for future faces) and a few hundred bytes of
+This keeps the 16 + 24 px pair at 7.17 MB of flash data inside the 8 MB
+partition (1.22 MB remains free for future faces) and a few hundred bytes of
 static RAM.
 
 > The previous implementation used `lv_binfont_create()` with

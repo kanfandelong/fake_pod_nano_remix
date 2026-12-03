@@ -16,6 +16,9 @@
 #include <sys/stat.h>
 
 #include "driver/gpio.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_co5300.h"
 #include "esp_log.h"
@@ -23,7 +26,18 @@
 #include "esp_timer.h"
 #include "nvs.h"
 #include "psa/crypto.h"
-#include "libs/tjpgd/tjpgd.h"
+/* stb_image covers both baseline/progressive JPEG and PNG.  Decode into
+ * PSRAM: a typical 600x600 cover is ~1 MB, which must not come out of the
+ * internal heap. */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 4096
+#define STBI_MALLOC(sz) heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_REALLOC(p, sz) heap_caps_realloc((p), (sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_FREE(p) heap_caps_free(p)
+#include "libs/gltf/stb_image/stb_image.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -1736,44 +1750,6 @@ static void lyrics_parse(void);
 static void library_add_current_cb(lv_event_t *event);
 static void library_add_cancel_cb(lv_event_t *event);
 
-typedef struct {
-    FILE *fp;
-    uint8_t *out;
-    uint16_t w;
-    uint16_t h;
-} jpeg_io_t;
-
-static size_t jpeg_in_cb(JDEC *jd, uint8_t *buff, size_t ndata)
-{
-    jpeg_io_t *io = (jpeg_io_t *)jd->device;
-    if (!io || !io->fp) return 0;
-    if (buff) return fread(buff, 1, ndata, io->fp);
-    if (fseek(io->fp, (long)ndata, SEEK_CUR) != 0) return 0;
-    return ndata;
-}
-
-static int jpeg_out_cb(JDEC *jd, void *bitmap, JRECT *rect)
-{
-    jpeg_io_t *io = (jpeg_io_t *)jd->device;
-    if (!io || !io->out) return 0;
-
-    uint16_t w = (uint16_t)(rect->right - rect->left + 1);
-    uint16_t h = (uint16_t)(rect->bottom - rect->top + 1);
-    if ((uint32_t)rect->left + w > io->w ||
-        (uint32_t)rect->top + h > io->h) {
-        return 0;
-    }
-
-    const uint8_t *src = (const uint8_t *)bitmap;
-    for (uint16_t y = 0; y < h; y++) {
-        uint8_t *dst = io->out + ((size_t)(rect->top + y) * io->w +
-                                   rect->left) * 3;
-        /* TJPGD already emits B,G,R, matching LVGL's RGB888 memory order. */
-        memcpy(dst, src + (size_t)y * w * 3, (size_t)w * 3);
-    }
-    return 1;
-}
-
 static void fit_dim(uint16_t sw, uint16_t sh, uint16_t max_w, uint16_t max_h,
                     uint16_t *dw, uint16_t *dh)
 {
@@ -1870,63 +1846,44 @@ static void cover_theme_colors(const uint8_t *data, uint16_t w, uint16_t h,
 }
 
 /* Decode the cover on the metadata worker, then box-filter it to exactly
- * COVER_SIZE x COVER_SIZE.  The UI receives a plain RGB888 image, so it never
- * runs a transformed layer or touches the SD card while audio is playing. */
-static uint8_t *decode_cover_jpeg(const char *path, uint16_t *w_out,
-                                  uint16_t *h_out, size_t *size_out,
-                                  uint8_t **large_out, uint16_t *lw_out,
-                                  uint16_t *lh_out, size_t *lsize_out)
+ * COVER_SIZE x COVER_SIZE.  stb_image handles baseline/progressive JPEG and
+ * PNG, and its allocations go to PSRAM.  The UI receives a plain RGB888 image,
+ * so it never runs a transformed layer or touches the SD card while playing. */
+static uint8_t *decode_cover_image(const uint8_t *data, size_t len,
+                                   uint16_t *w_out, uint16_t *h_out,
+                                   size_t *size_out, uint8_t **large_out,
+                                   uint16_t *lw_out, uint16_t *lh_out,
+                                   size_t *lsize_out)
 {
     if (large_out) *large_out = NULL;
     if (lw_out) *lw_out = 0;
     if (lh_out) *lh_out = 0;
     if (lsize_out) *lsize_out = 0;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-
-    void *work = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!work) work = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!work) {
-        fclose(fp);
+    if (!data || len == 0 || len > 0x7FFFFFFFu) {
         return NULL;
     }
 
-    jpeg_io_t io = {.fp = fp};
-    JDEC jd;
-    JRESULT rc = jd_prepare(&jd, jpeg_in_cb, work, 4096, &io);
-    if (rc != JDR_OK || jd.width == 0 || jd.height == 0) {
-        heap_caps_free(work);
-        fclose(fp);
+    int src_w_i = 0, src_h_i = 0, comp = 0;
+    stbi_uc *decoded = stbi_load_from_memory(data, (int)len, &src_w_i,
+                                             &src_h_i, &comp, 3);
+    (void)comp;
+    if (!decoded || src_w_i <= 0 || src_h_i <= 0 ||
+        src_w_i > 4096 || src_h_i > 4096) {
+        ESP_LOGW(TAG, "cover decode failed: %dx%d (%s)", src_w_i, src_h_i,
+                 stbi_failure_reason() ? stbi_failure_reason() : "?");
+        if (decoded) heap_caps_free(decoded);
         return NULL;
     }
 
-    uint16_t src_w = jd.width;
-    uint16_t src_h = jd.height;
-    /* Decode full-size: TJPGD's 1/2 scaling path only adjusts the output
-     * rectangle, not the MCU bitmap, so it produces a tiled/sheared image. */
-    uint16_t dec_w = src_w;
-    uint16_t dec_h = src_h;
-    uint8_t tjpgd_scale = 0;
+    uint16_t src_w = (uint16_t)src_w_i;
+    uint16_t src_h = (uint16_t)src_h_i;
+    size_t dec_size = (size_t)src_w * src_h * 3;
 
-    size_t dec_size = (size_t)dec_w * dec_h * 3;
-    uint8_t *decoded = heap_caps_malloc(dec_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!decoded) {
-        heap_caps_free(work);
-        fclose(fp);
-        return NULL;
-    }
-
-    io.out = decoded;
-    io.w = dec_w;
-    io.h = dec_h;
-    rc = jd_decomp(&jd, jpeg_out_cb, tjpgd_scale);
-
-    heap_caps_free(work);
-    fclose(fp);
-
-    if (rc != JDR_OK) {
-        heap_caps_free(decoded);
-        return NULL;
+    /* stb outputs R,G,B; LVGL RGB888 memory order is B,G,R. */
+    for (size_t i = 0; i < (size_t)src_w * src_h; i++) {
+        uint8_t r = decoded[i * 3 + 0];
+        decoded[i * 3 + 0] = decoded[i * 3 + 2];
+        decoded[i * 3 + 2] = r;
     }
 
     uint16_t normal_w, normal_h;
@@ -1937,7 +1894,7 @@ static uint8_t *decode_cover_jpeg(const char *path, uint16_t *w_out,
         heap_caps_free(decoded);
         return NULL;
     }
-    downscale_bgr(decoded, dec_w, dec_h, out, normal_w, normal_h);
+    downscale_bgr(decoded, src_w, src_h, out, normal_w, normal_h);
 
     /* Pure-cover source: fit inside 460x460, preserving aspect ratio.  Never
      * upscale smaller artwork (that was the source of the blur). */
@@ -2069,29 +2026,14 @@ static void apply_ready_metadata(void)
     else update_now_static();
 }
 
-static uint8_t *decode_probe_cover(uint8_t *data, size_t len,
+static uint8_t *decode_probe_cover(const uint8_t *data, size_t len,
                                    uint16_t *w_out, uint16_t *h_out,
                                    size_t *size_out, uint8_t **large_out,
                                    uint16_t *lw_out, uint16_t *lh_out,
                                    size_t *lsize_out)
 {
-    if (!data || len == 0) return NULL;
-
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "%s/probe_cover.jpg", POD_STORAGE_CACHE_ROOT);
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) return NULL;
-    size_t written = fwrite(data, 1, len, fp);
-    fclose(fp);
-    if (written != len) {
-        (void)remove(tmp);
-        return NULL;
-    }
-
-    uint8_t *cover = decode_cover_jpeg(tmp, w_out, h_out, size_out,
-                                       large_out, lw_out, lh_out, lsize_out);
-    (void)remove(tmp);
-    return cover;
+    return decode_cover_image(data, len, w_out, h_out, size_out,
+                              large_out, lw_out, lh_out, lsize_out);
 }
 
 static void play_worker_task(void *arg)
@@ -2431,6 +2373,170 @@ static void indev_activity_cb(lv_event_t *event)
     /* Touch is disabled while the screen is off or while the pure-cover page
      * has no menu open; this callback only feeds the idle timer. */
     ui.last_activity_us = esp_timer_get_time();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Battery gauge                                                              */
+/* -------------------------------------------------------------------------- */
+
+#define BAT_ADC_PIN 1 /* pinmap.txt: BAT_ADC_PIN */
+
+static adc_oneshot_unit_handle_t s_batt_adc;
+static adc_cali_handle_t s_batt_cali;
+static adc_channel_t s_batt_chan;
+static bool s_batt_ready;
+static int s_batt_icon = -1;
+static bool s_batt_low;
+static int64_t s_batt_next_us;
+
+typedef struct {
+    uint16_t mv;
+    uint8_t pct;
+} batt_point_t;
+
+/* Approximate 3.8 V nominal / 4.2 V full Li-ion discharge curve.  The ADC
+ * sees half of the pack voltage (0.5 divider). */
+static const batt_point_t kBattCurve[] = {
+    {3300, 0},   {3450, 5},   {3550, 12},  {3650, 25},
+    {3750, 40},  {3800, 50},  {3900, 65},  {4000, 80},
+    {4100, 91},  {4200, 100},
+};
+
+static int batt_percent_from_mv(int mv)
+{
+    if (mv <= kBattCurve[0].mv) return 0;
+    const size_t n = sizeof(kBattCurve) / sizeof(kBattCurve[0]);
+    if (mv >= kBattCurve[n - 1].mv) return 100;
+
+    for (size_t i = 1; i < n; i++) {
+        if (mv <= kBattCurve[i].mv) {
+            int lo_mv = kBattCurve[i - 1].mv;
+            int hi_mv = kBattCurve[i].mv;
+            int lo_pct = kBattCurve[i - 1].pct;
+            int hi_pct = kBattCurve[i].pct;
+            int span = hi_mv - lo_mv;
+            if (span <= 0) return hi_pct;
+            return lo_pct + (mv - lo_mv) * (hi_pct - lo_pct) / span;
+        }
+    }
+    return 100;
+}
+
+static int batt_icon_index(int pct)
+{
+    if (pct >= 88) return 4;
+    if (pct >= 63) return 3;
+    if (pct >= 38) return 2;
+    if (pct >= 13) return 1;
+    return 0;
+}
+
+static void batt_apply_icon(int pct)
+{
+    if (!ui.top_battery) return;
+
+    static const char *symbols[] = {
+        LV_SYMBOL_BATTERY_EMPTY,
+        LV_SYMBOL_BATTERY_1,
+        LV_SYMBOL_BATTERY_2,
+        LV_SYMBOL_BATTERY_3,
+        LV_SYMBOL_BATTERY_FULL,
+    };
+    int icon = batt_icon_index(pct);
+    lv_label_set_text_static(ui.top_battery, symbols[icon]);
+    set_label_font(ui.top_battery, F_SMALL, pct <= 15 ? C_ACCENT : C_MUTED);
+}
+
+static int batt_read_pin_mv(void)
+{
+    if (!s_batt_ready || !s_batt_adc) return -1;
+
+    int sum = 0;
+    int count = 0;
+    for (int i = 0; i < 8; i++) {
+        int raw = 0;
+        if (adc_oneshot_read(s_batt_adc, s_batt_chan, &raw) != ESP_OK) {
+            continue;
+        }
+        int mv = 0;
+        if (s_batt_cali) {
+            if (adc_cali_raw_to_voltage(s_batt_cali, raw, &mv) != ESP_OK) {
+                continue;
+            }
+        } else {
+            /* 12 dB attenuation has a nominal 3.1 V full scale. */
+            mv = raw * 3100 / 4095;
+        }
+        sum += mv;
+        count++;
+    }
+    return count ? sum / count : -1;
+}
+
+static void batt_update(bool force)
+{
+    int pin_mv = batt_read_pin_mv();
+    if (pin_mv < 0) return;
+
+    int pack_mv = pin_mv * 2;
+    int pct = batt_percent_from_mv(pack_mv);
+    int icon = batt_icon_index(pct);
+    bool low = pct <= 15;
+    if (!force && icon == s_batt_icon && low == s_batt_low) return;
+
+    s_batt_icon = icon;
+    s_batt_low = low;
+    batt_apply_icon(pct);
+    ESP_LOGI(TAG, "battery: %d mV -> %d%%", pack_mv, pct);
+}
+
+static void batt_init(void)
+{
+    adc_unit_t unit;
+    adc_channel_t channel;
+    esp_err_t err = adc_oneshot_io_to_channel(BAT_ADC_PIN, &unit, &channel);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC GPIO%d unavailable: %s", BAT_ADC_PIN,
+                 esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_unit_init_cfg_t unit_cfg = {.unit_id = unit};
+    err = adc_oneshot_new_unit(&unit_cfg, &s_batt_adc);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC init failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    err = adc_oneshot_config_channel(s_batt_adc, channel, &chan_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC channel config failed: %s",
+                 esp_err_to_name(err));
+        adc_oneshot_del_unit(s_batt_adc);
+        s_batt_adc = NULL;
+        return;
+    }
+
+    adc_cali_curve_fitting_config_t cal_cfg = {
+        .unit_id = unit,
+        .chan = channel,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    if (adc_cali_create_scheme_curve_fitting(&cal_cfg, &s_batt_cali) != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC calibration unavailable; using raw scale");
+        s_batt_cali = NULL;
+    }
+
+    s_batt_chan = channel;
+    s_batt_ready = true;
+    s_batt_next_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "battery ADC ready: GPIO%d, unit=%d, channel=%d",
+             BAT_ADC_PIN, (int)unit, (int)channel);
 }
 
 static void build_chrome(void)
@@ -3452,7 +3558,7 @@ static void lyrics_toggle_cb(lv_event_t *event)
     pod_ui_rebuild();
 }
 
-#define LYRICS_CONTENT_Y (-44)
+#define LYRICS_ANCHOR_Y 100
 #define LYRICS_LINE_STEP 36
 
 static void lyrics_fill_lines(size_t idx)
@@ -3471,6 +3577,18 @@ static void lyrics_fill_lines(size_t idx)
         uint32_t color = (slot == 4) ? C_TEXT : C_MUTED;
         set_label_font(label, F_NOW_CN, color);
     }
+
+    if (!ui.np_lyrics_content) return;
+
+    /* Labels use natural height: a lyric longer than the 400 px line wraps to
+     * another row instead of being shortened with an ellipsis.  Flex arranges
+     * the nine slots, then the content is shifted so the current lyric's first
+     * row stays at the same anchor. */
+    lv_obj_update_layout(ui.np_lyrics_content);
+    if (ui.np_lyrics_lines[4]) {
+        lv_obj_set_y(ui.np_lyrics_content,
+                     LYRICS_ANCHOR_Y - lv_obj_get_y(ui.np_lyrics_lines[4]));
+    }
 }
 
 static void lyrics_anim_ready(lv_anim_t *anim)
@@ -3479,22 +3597,32 @@ static void lyrics_anim_ready(lv_anim_t *anim)
     s_lyric_animating = false;
     s_lyric_current = s_lyric_pending;
     lyrics_fill_lines(s_lyric_current);
-    if (ui.np_lyrics_content) {
-        lv_obj_set_y(ui.np_lyrics_content, LYRICS_CONTENT_Y);
-    }
 }
 
 static void lyrics_anim_start(bool forward)
 {
     if (!ui.np_lyrics_content) return;
+
+    /* The distance is variable now: the next/previous lyric may have wrapped
+     * to two or more rows.  Read the actual flex positions before the content
+     * is rebuilt. */
+    int32_t step = LYRICS_LINE_STEP;
+    lv_obj_t *current = ui.np_lyrics_lines[4];
+    lv_obj_t *adjacent = ui.np_lyrics_lines[forward ? 5 : 3];
+    if (current && adjacent) {
+        int32_t delta = forward
+                            ? lv_obj_get_y(adjacent) - lv_obj_get_y(current)
+                            : lv_obj_get_y(current) - lv_obj_get_y(adjacent);
+        if (delta > 0) step = delta;
+    }
+
     s_lyric_animating = true;
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, ui.np_lyrics_content);
     lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
-    lv_anim_set_values(&a, LYRICS_CONTENT_Y,
-                       forward ? LYRICS_CONTENT_Y - LYRICS_LINE_STEP
-                               : LYRICS_CONTENT_Y + LYRICS_LINE_STEP);
+    int32_t y = lv_obj_get_y(ui.np_lyrics_content);
+    lv_anim_set_values(&a, y, forward ? y - step : y + step);
     lv_anim_set_time(&a, 300);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
     lv_anim_set_ready_cb(&a, lyrics_anim_ready);
@@ -3530,11 +3658,9 @@ static void build_lyrics_panel(void)
     lv_obj_set_style_pad_all(ui.np_lyrics_panel, 0, 0);
 
     ui.np_lyrics_content = lv_obj_create(ui.np_lyrics_panel);
-    lv_obj_set_size(ui.np_lyrics_content, 428,
-                    s_lyric_timed ? 9 * LYRICS_LINE_STEP
-                                  : LV_SIZE_CONTENT);
-    lv_obj_set_pos(ui.np_lyrics_content, 0,
-                   s_lyric_timed ? LYRICS_CONTENT_Y : 0);
+    lv_obj_set_width(ui.np_lyrics_content, 428);
+    lv_obj_set_height(ui.np_lyrics_content, LV_SIZE_CONTENT);
+    lv_obj_set_pos(ui.np_lyrics_content, 0, 0);
     lv_obj_set_style_bg_opa(ui.np_lyrics_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(ui.np_lyrics_content, 0, 0);
     lv_obj_set_style_radius(ui.np_lyrics_content, 0, 0);
@@ -3542,18 +3668,21 @@ static void build_lyrics_panel(void)
     no_scroll(ui.np_lyrics_content);
 
     if (s_lyric_timed) {
+        lv_obj_set_flex_flow(ui.np_lyrics_content, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(ui.np_lyrics_content, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(ui.np_lyrics_content, 6, 0);
+
         for (int i = 0; i < 9; i++) {
             ui.np_lyrics_lines[i] =
                 mk_label(ui.np_lyrics_content, "", F_NOW_CN,
                          i == 4 ? C_TEXT : C_MUTED);
             lv_obj_set_width(ui.np_lyrics_lines[i], 400);
-            lv_obj_set_height(ui.np_lyrics_lines[i], 30);
+            lv_obj_set_height(ui.np_lyrics_lines[i], LV_SIZE_CONTENT);
             lv_label_set_long_mode(ui.np_lyrics_lines[i],
-                                   LV_LABEL_LONG_DOT);
+                                   LV_LABEL_LONG_WRAP);
             lv_obj_set_style_text_align(ui.np_lyrics_lines[i],
                                         LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_align(ui.np_lyrics_lines[i], LV_ALIGN_TOP_MID, 0,
-                         i * LYRICS_LINE_STEP);
         }
         ui.np_lyrics_text = ui.np_lyrics_lines[4];
         no_scroll(ui.np_lyrics_panel);
@@ -5500,6 +5629,10 @@ static void ui_timer_cb(lv_timer_t *timer)
     }
 
     int64_t now = esp_timer_get_time();
+    if (s_batt_ready && !ui.screen_off && now >= s_batt_next_us) {
+        s_batt_next_us = now + 2000000;
+        batt_update(false);
+    }
     if (!ui.screen_off && ui.auto_off_sec > 0 &&
         now - ui.last_activity_us > (int64_t)ui.auto_off_sec * 1000000) {
         screen_power(false);
@@ -5966,7 +6099,9 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, 0);
     no_scroll(ui.screen);
 
+    batt_init();
     build_chrome();
+    batt_update(true);
 
     ui.page = lv_obj_create(ui.screen);
     lv_obj_set_size(ui.page, UI_W, ui.page_h);

@@ -69,10 +69,20 @@ static void probe_meta_cb(void *user, const espaudiocore_meta_t *meta)
 
     bool is_cover = strcasecmp(meta->type, "APIC") == 0 ||
                     strcasecmp(meta->type, "PICTURE") == 0;
-    if (!is_cover || meta->len == 0) return;
-    if (meta->mime && !strstr(meta->mime, "jpeg") &&
-        !strstr(meta->mime, "jpg")) {
-        return; /* the UI cover decoder is TJPGD/JPEG only */
+    if (!is_cover || meta->len < 3) return;
+
+    /* Trust the image signature, not the tag's MIME string: some taggers
+     * write "image/jpg", omit the MIME, or put a PNG in an APIC frame.  The
+     * UI decoder handles JPEG (baseline/progressive) and PNG. */
+    const uint8_t *raw = (const uint8_t *)meta->data;
+    static const uint8_t png_sig[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    bool jpeg = raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
+    bool png = meta->len >= sizeof(png_sig) &&
+               memcmp(raw, png_sig, sizeof(png_sig)) == 0;
+    if (!jpeg && !png) {
+        ESP_LOGW(TAG, "cover ignored: mime=%s first=%02x %02x %02x",
+                 meta->mime ? meta->mime : "?", raw[0], raw[1], raw[2]);
+        return;
     }
 
     uint8_t *buf = heap_caps_malloc(meta->len, MALLOC_CAP_SPIRAM);
@@ -82,7 +92,7 @@ static void probe_meta_cb(void *user, const espaudiocore_meta_t *meta)
     s_probe_meta.cover = buf;
     s_probe_meta.cover_len = meta->len;
     snprintf(s_probe_meta.mime, sizeof(s_probe_meta.mime), "%s",
-             meta->mime ? meta->mime : "image/jpeg");
+             jpeg ? "image/jpeg" : "image/png");
     s_probe_meta.pic_type = meta->pic_type;
 }
 
