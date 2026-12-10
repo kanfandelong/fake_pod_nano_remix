@@ -246,8 +246,8 @@ static const void *font_get_glyph_bitmap(lv_font_glyph_dsc_t *dsc,
 
 static void font_self_check(lv_font_t *font, uint16_t pixel_size)
 {
-    static const uint32_t probes[] = {'A', 0x4E2D}; /* A, 中 */
-    static const char *names[] = {"ASCII", "CJK"};
+    static const uint32_t probes[] = {'A', 0x4E2D, 0x3042, 0x30A2}; /* A, 中, あ, ア */
+    static const char *names[] = {"ASCII", "CJK", "Hiragana", "Katakana"};
     lv_draw_buf_t *buf = lv_draw_buf_create(64, 64, LV_COLOR_FORMAT_A8, 0);
     if (!buf) return;
 

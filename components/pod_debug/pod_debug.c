@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "cs43131.h"
+#include "pod_dac2.h"
 #include "pod_ui.h"
 #include "driver/i2c_master.h"
 #include "esp_chip_info.h"
@@ -210,12 +211,17 @@ static int cmd_taskload(int argc, char **argv)
     int window_sec = 5;
     if (argc >= 2) {
         window_sec = atoi(argv[1]);
-        if (window_sec <= 0 || window_sec > 60) {
-            PRINT_ERROR("Invalid window. Use 1-60 seconds.");
+        if (window_sec < 0 || window_sec > 60) {
+            PRINT_ERROR("Invalid window. Use 0 or 1-60 seconds.");
             return 1;
         }
     }
-    PRINT_INFO("Measuring CPU load over the last %d seconds...", window_sec);
+    bool no_window = window_sec == 0;
+    if (no_window) {
+        PRINT_INFO("No time window: showing accumulated task runtimes.");
+    } else {
+        PRINT_INFO("Measuring CPU load over the last %d seconds...", window_sec);
+    }
 
     UBaseType_t task_count = uxTaskGetNumberOfTasks();
     if (task_count == 0) {
@@ -231,6 +237,50 @@ static int cmd_taskload(int argc, char **argv)
 
     uint32_t total_time1 = 0;
     UBaseType_t count1 = uxTaskGetSystemState(snap1, task_count, &total_time1);
+
+    if (no_window) {
+        size_t max_name_len = 4;
+        for (UBaseType_t i = 0; i < count1; i++) {
+            size_t len = strlen(snap1[i].pcTaskName);
+            if (len > max_name_len) max_name_len = len;
+        }
+        max_name_len += 2;
+
+        printf("\n--- Task Runtime (no window) ---\n");
+        printf("%-*s %5s %5s %5s %5s %5s %10s %12s\n",
+               (int)max_name_len, "Name",
+               "Core", "Num", "State", "Prio", "WDT", "Stack", "Runtime(us)");
+        printf("%-*s ----- ----- ----- ----- ----- ---------- ------------\n",
+               (int)max_name_len, "----");
+
+        const char state[6][2] = {"X", "R", "B", "S", "D", "?"};
+        const int state_count = sizeof(state) / sizeof(state[0]);
+
+        for (UBaseType_t i = 0; i < count1; i++) {
+            const TaskStatus_t *t = &snap1[i];
+            const char *state_str =
+                (t->eCurrentState < (eTaskState)state_count)
+                    ? state[t->eCurrentState] : "?";
+            esp_err_t wdt_ret = esp_task_wdt_status(t->xHandle);
+            const char *wdt_str =
+                (wdt_ret == ESP_OK) ? "    +" : "    -";
+            int core = (t->xCoreID == tskNO_AFFINITY) ? -1 : (int)t->xCoreID;
+            unsigned long run_time = (unsigned long)t->ulRunTimeCounter;
+
+            printf("%-*s %5d %5u %5s %2u/%2u %5s %10lu %12lu\n",
+                   (int)max_name_len, t->pcTaskName,
+                   core,
+                   t->xTaskNumber,
+                   state_str,
+                   t->uxBasePriority,
+                   t->uxCurrentPriority,
+                   wdt_str,
+                   (unsigned long)t->usStackHighWaterMark,
+                   run_time);
+        }
+        free(snap1);
+        return 0;
+    }
 
     vTaskDelay(pdMS_TO_TICKS(window_sec * 1000));
 
@@ -1035,6 +1085,58 @@ static int cmd_uisave(int argc, char **argv)
     return 0;
 }
 
+static int cmd_dac2(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: dac2 <on|off>");
+        return 1;
+    }
+    bool on = strcmp(argv[1], "on") == 0;
+    pod_dac2_set_enabled(on);
+    PRINT_SUCCESS("DAC2 %s", on ? "enabled" : "disabled");
+    return 0;
+}
+
+static int cmd_bass(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: bass <on|off>");
+        return 1;
+    }
+    bool on = strcmp(argv[1], "on") == 0;
+    pod_dac2_set_filter(on);
+    PRINT_SUCCESS("Bass IIR %s", on ? "enabled" : "disabled");
+    return 0;
+}
+
+static int cmd_basscut(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: basscut <50..500>");
+        return 1;
+    }
+    int hz = atoi(argv[1]);
+    if (hz < 50) hz = 50;
+    if (hz > 500) hz = 500;
+    pod_dac2_set_cutoff_hz((uint16_t)hz);
+    PRINT_SUCCESS("Bass cutoff %d Hz", hz);
+    return 0;
+}
+
+static int cmd_bassgain(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: bassgain <-24..24>");
+        return 1;
+    }
+    int db = atoi(argv[1]);
+    if (db < -24) db = -24;
+    if (db > 24) db = 24;
+    pod_dac2_set_gain_db(db);
+    PRINT_SUCCESS("Bass gain %d dB", db);
+    return 0;
+}
+
 static int cmd_uicovermode(int argc, char **argv)
 {
     (void)argc;
@@ -1097,7 +1199,7 @@ static const esp_console_cmd_t s_commands[] = {
     {.command = "heapdump", .help = "Dump heap structure", .hint = "heapdump [internal|spiram|dma|caps]", .func = cmd_heapdump},
     {.command = "tasklist", .help = "Print task list and stack info", .hint = NULL, .func = cmd_tasklist},
     {.command = "tasks", .help = "Alias for tasklist", .hint = NULL, .func = cmd_tasklist},
-    {.command = "taskload", .help = "Show CPU load over the last N seconds", .hint = "taskload [seconds]", .func = cmd_taskload},
+    {.command = "taskload", .help = "Show CPU load over N seconds, or total task runtime with 0", .hint = "taskload [seconds|0]", .func = cmd_taskload},
     {.command = "backtrace", .help = "Print current task backtrace", .hint = NULL, .func = cmd_backtrace},
     {.command = "backtrace_all", .help = "Print all task backtraces", .hint = NULL, .func = cmd_backtrace_all},
     {.command = "espreg", .help = "Read or write a register (with optional bit)", .hint = "espreg <-r|-w> <address> [-bit <bit>] [value]", .func = cmd_espreg},
@@ -1124,6 +1226,10 @@ static const esp_console_cmd_t s_commands[] = {
     {.command = "uilyrics", .help = "Toggle lyrics view", .hint = NULL, .func = cmd_uilyrics},
     {.command = "uiautosave", .help = "Set LittleFS autosave minutes", .hint = "uiautosave <min>", .func = cmd_uiautosave},
     {.command = "uiautooff", .help = "Set auto screen-off seconds", .hint = "uiautooff <sec>", .func = cmd_uiautooff},
+    {.command = "dac2", .help = "Enable/disable the DAC2 bass output", .hint = "dac2 <on|off>", .func = cmd_dac2},
+    {.command = "bass", .help = "Enable/disable the bass IIR filter", .hint = "bass <on|off>", .func = cmd_bass},
+    {.command = "basscut", .help = "Set bass low-pass cutoff", .hint = "basscut <50..500>", .func = cmd_basscut},
+    {.command = "bassgain", .help = "Set DAC2 bass gain in dB", .hint = "bassgain <-24..24>", .func = cmd_bassgain},
     {.command = "uisave", .help = "Save settings/playback data now", .hint = NULL, .func = cmd_uisave},
     {.command = "uicovermode", .help = "Toggle pure cover mode", .hint = NULL, .func = cmd_uicovermode},
     {.command = "uiscreen", .help = "Toggle screen power", .hint = NULL, .func = cmd_uiscreen},

@@ -8,14 +8,20 @@
 #include "pod_ui.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "driver/gpio.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_co5300.h"
 #include "esp_log.h"
@@ -23,16 +29,27 @@
 #include "esp_timer.h"
 #include "nvs.h"
 #include "psa/crypto.h"
-#include "libs/tjpgd/tjpgd.h"
+/* stb_image covers both baseline/progressive JPEG and PNG.  Decode into
+ * PSRAM: a typical 600x600 cover is ~1 MB, which must not come out of the
+ * internal heap. */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 4096
+#define STBI_MALLOC(sz) heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_REALLOC(p, sz) heap_caps_realloc((p), (sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_FREE(p) heap_caps_free(p)
+#include "libs/gltf/stb_image/stb_image.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "pod_audio.h"
+#include "pod_dac2.h"
 #include "pod_display.h"
 #include "pod_font.h"
 #include "heart_icons.h"
-#include "pod_metadata.h"
 #include "pod_storage.h"
 
 static const char *TAG = "pod_ui";
@@ -199,6 +216,11 @@ typedef struct {
     int auto_off_sec;
     int autosave_min;
     bool gapless;
+    bool file_sort;
+    bool dac2_enabled;
+    bool bass_filter;
+    int bass_cutoff_hz;
+    int bass_gain_db;
     bool screen_off;
     bool cover_only;
     bool touch_enabled;
@@ -207,7 +229,6 @@ typedef struct {
     int64_t last_activity_us;
     int64_t last_play_change_us;
     int64_t last_autosave_us;
-    char cover_path[260];
     uint8_t *cover_data;
     uint16_t cover_w;
     uint16_t cover_h;
@@ -296,6 +317,7 @@ static volatile bool s_pending_top_list;
 static volatile bool s_pending_fav_toggle;
 static volatile bool s_pending_favorites;
 static volatile bool s_pending_lyrics_toggle;
+static volatile bool s_resume_lyrics; /* reopen lyrics once the next track's probe finishes */
 static volatile int s_pending_repeat = -1;
 static volatile bool s_pending_next;
 static volatile int s_pending_play_index = -1;
@@ -311,13 +333,36 @@ static volatile bool s_pending_scroll;
 typedef struct {
     char path[512];
     uint32_t seq;
+    bool reuse_meta;
 } play_req_t;
 
+typedef struct {
+    char title[128];
+    char artist[128];
+    char album[128];
+    char *lyrics;
+    size_t lyrics_len;
+} ui_meta_t;
+
+/* Cover work is handed off from the playback-control worker to this queue so
+ * a slow JPEG/PNG decode never delays starting the next track. */
+typedef struct {
+    uint32_t seq;
+    char title[128];
+    char artist[128];
+    char album[128];
+    char *lyrics;
+    size_t lyrics_len;
+    uint8_t *cover;
+    size_t cover_len;
+} image_job_t;
+
 static QueueHandle_t s_play_queue;
+static QueueHandle_t s_image_queue;
 static SemaphoreHandle_t s_meta_lock;
-static pod_metadata_t s_meta_result;
+static ui_meta_t s_meta_result;
 static uint32_t s_meta_seq;
-static uint32_t s_play_seq;
+static volatile uint32_t s_play_seq;
 static uint8_t *s_meta_cover;
 static uint16_t s_meta_cover_w;
 static uint16_t s_meta_cover_h;
@@ -619,6 +664,10 @@ static void settings_load(void)
     uint16_t autosave;
     uint8_t g;
     uint8_t song_stats;
+    uint8_t dac2;
+    uint8_t bass_iir;
+    uint16_t bass_cut;
+    int8_t bass_gain;
     if (nvs_get_u8(h, "bright", &b) == ESP_OK && b >= 10 && b <= 100) {
         ui.brightness = b;
     }
@@ -640,6 +689,24 @@ static void settings_load(void)
     if (nvs_get_u8(h, "songstats", &song_stats) == ESP_OK) {
         ui.song_stats_enabled = song_stats != 0;
     }
+    uint8_t file_sort;
+    if (nvs_get_u8(h, "filesort", &file_sort) == ESP_OK) {
+        ui.file_sort = file_sort != 0;
+    }
+    if (nvs_get_u8(h, "dac2", &dac2) == ESP_OK) {
+        ui.dac2_enabled = dac2 != 0;
+    }
+    if (nvs_get_u8(h, "bass_iir", &bass_iir) == ESP_OK) {
+        ui.bass_filter = bass_iir != 0;
+    }
+    if (nvs_get_u16(h, "bass_cut", &bass_cut) == ESP_OK &&
+        bass_cut >= 50 && bass_cut <= 500) {
+        ui.bass_cutoff_hz = bass_cut;
+    }
+    if (nvs_get_i8(h, "bass_gain", &bass_gain) == ESP_OK &&
+        bass_gain >= -24 && bass_gain <= 24) {
+        ui.bass_gain_db = bass_gain;
+    }
     nvs_close(h);
 }
 
@@ -653,12 +720,19 @@ static void settings_save(void)
     (void)nvs_set_u16(h, "autosave_min", (uint16_t)ui.autosave_min);
     (void)nvs_set_u8(h, "gapless", ui.gapless ? 1 : 0);
     (void)nvs_set_u8(h, "songstats", ui.song_stats_enabled ? 1 : 0);
+    (void)nvs_set_u8(h, "filesort", ui.file_sort ? 1 : 0);
+    (void)nvs_set_u8(h, "dac2", ui.dac2_enabled ? 1 : 0);
+    (void)nvs_set_u8(h, "bass_iir", ui.bass_filter ? 1 : 0);
+    (void)nvs_set_u16(h, "bass_cut", (uint16_t)ui.bass_cutoff_hz);
+    (void)nvs_set_i8(h, "bass_gain", (int8_t)ui.bass_gain_db);
     (void)nvs_commit(h);
     nvs_close(h);
     ESP_LOGI(TAG, "settings saved: bright=%d vol=%d auto_off=%d autosave=%d "
-             "gapless=%d songstats=%d",
+             "gapless=%d songstats=%d filesort=%d dac2=%d bass_iir=%d "
+             "bass_cut=%d bass_gain=%d",
              ui.brightness, ui.volume_db, ui.auto_off_sec, ui.autosave_min,
-             ui.gapless, ui.song_stats_enabled);
+             ui.gapless, ui.song_stats_enabled, ui.file_sort, ui.dac2_enabled,
+             ui.bass_filter, ui.bass_cutoff_hz, ui.bass_gain_db);
 }
 
 #define PLAYBACK_FILE POD_STORAGE_USER_DATA "/playback.bin"
@@ -728,6 +802,24 @@ static void playback_load(void)
 
 static SemaphoreHandle_t s_playback_lock;
 
+#define SAVE_VBUF_BYTES 8192
+
+/* Picolibc's default stdio buffer is only 128 bytes, which turns each logical
+ * save into many VFS/LittleFS writes.  Use a larger PSRAM buffer for the small
+ * data files written from UI/storage-safe paths.  The buffer must stay alive
+ * until fclose(). */
+static uint8_t *save_vbuf_attach(FILE *fp)
+{
+    if (!fp) return NULL;
+    uint8_t *buf = heap_caps_malloc(SAVE_VBUF_BYTES, MALLOC_CAP_SPIRAM);
+    if (!buf) return NULL;
+    if (setvbuf(fp, (char *)buf, _IOFBF, SAVE_VBUF_BYTES) != 0) {
+        heap_caps_free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 static void playback_save_fields(const char *path, const char *title,
                                  const char *artist, const char *album,
                                  uint32_t count)
@@ -762,8 +854,10 @@ static void playback_save_fields(const char *path, const char *title,
         if (s_playback_lock) xSemaphoreGive(s_playback_lock);
         return;
     }
+    uint8_t *vbuf = save_vbuf_attach(fp);
     size_t n = fwrite(&b, 1, sizeof(b), fp);
     fclose(fp);
+    if (vbuf) heap_caps_free(vbuf);
     if (n != sizeof(b)) {
         ESP_LOGW(TAG, "playback save short write");
         if (s_playback_lock) xSemaphoreGive(s_playback_lock);
@@ -850,6 +944,9 @@ static size_t s_song_map_count;
 static size_t s_song_map_cap;
 static size_t s_song_map_evictions;
 static bool s_song_map_full_warned;
+static FILE *s_song_map_fp;
+static uint8_t *s_song_map_vbuf;
+static bool s_song_map_dirty;
 
 #define SONG_FAVORITE_BYTE 0
 #define SONG_FAVORITE_BIT  0x01
@@ -910,6 +1007,7 @@ static void song_map_load(void)
     s_song_map = NULL;
     s_song_map_evictions = 0;
     s_song_map_full_warned = false;
+    s_song_map_dirty = false;
     (void)song_map_reserve(64);
 
     FILE *fp = fopen(SONG_MAP_FILE, "rb");
@@ -960,46 +1058,65 @@ static const char *song_map_path_locked(const uint8_t hash[SONG_STAT_HASH_SIZE])
     return i >= 0 ? s_song_map[i].path : NULL;
 }
 
-/* Append one mapping.  This happens only the first time a song is seen, so
- * ordinary playback does not rewrite the path table. */
-static void song_map_append_locked(const song_map_entry_t *e)
+static void song_map_close_locked(void);
+
+static bool song_map_open_locked(void)
 {
+    if (s_song_map_fp) return true;
+
     FILE *fp = fopen(SONG_MAP_FILE, "r+b");
     bool created = false;
     if (!fp) {
         fp = fopen(SONG_MAP_FILE, "wb");
         created = true;
     }
-    if (!fp) return;
+    if (!fp) return false;
 
-    song_map_header_t h = {
-        .magic = SONG_MAP_MAGIC,
-        .version = SONG_MAP_VERSION,
-    };
+    s_song_map_vbuf = save_vbuf_attach(fp);
     if (created) {
-        fwrite(&h, 1, sizeof(h), fp);
+        song_map_header_t h = {
+            .magic = SONG_MAP_MAGIC,
+            .version = SONG_MAP_VERSION,
+        };
+        (void)fwrite(&h, 1, sizeof(h), fp);
     }
-
+    s_song_map_fp = fp;
     if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
+        song_map_close_locked();
+        return false;
+    }
+    return true;
+}
+
+static void song_map_close_locked(void)
+{
+    if (s_song_map_fp) {
+        fclose(s_song_map_fp);
+        s_song_map_fp = NULL;
+    }
+    if (s_song_map_vbuf) {
+        heap_caps_free(s_song_map_vbuf);
+        s_song_map_vbuf = NULL;
+    }
+}
+
+/* Keep the file open while playing so the hot path is only a buffered append.
+ * Header/count and fsync happen only at save_all_littlefs_data()/uisave. */
+static void song_map_append_locked(const song_map_entry_t *e)
+{
+    int64_t t0 = esp_timer_get_time();
+    if (!song_map_open_locked()) {
+        ESP_LOGW(TAG, "song_map append: open failed");
         return;
     }
-    if (fwrite(e, 1, sizeof(*e), fp) != sizeof(*e)) {
-        fclose(fp);
+    if (fwrite(e, 1, sizeof(*e), s_song_map_fp) != sizeof(*e)) {
+        ESP_LOGW(TAG, "song_map append: write failed");
         return;
     }
-    long end = ftell(fp);
-    if (end < (long)sizeof(h)) {
-        fclose(fp);
-        return;
-    }
-    h.count = (uint32_t)((end - (long)sizeof(h)) / (long)sizeof(*e));
-    if (fseek(fp, 0, SEEK_SET) != 0 ||
-        fwrite(&h, 1, sizeof(h), fp) != sizeof(h)) {
-        fclose(fp);
-        return;
-    }
-    fclose(fp);
+    s_song_map_dirty = true;
+    int64_t t1 = esp_timer_get_time();
+    ESP_LOGI(TAG, "song_map append: buffered=%lld us count=%u",
+             (long long)(t1 - t0), (unsigned)s_song_map_count);
 }
 
 static uint32_t song_stat_count_locked(const uint8_t hash[SONG_STAT_HASH_SIZE])
@@ -1025,6 +1142,7 @@ static bool song_stat_favorite_locked(const uint8_t hash[SONG_STAT_HASH_SIZE])
 
 static void song_map_compact_locked(void)
 {
+    song_map_close_locked();
     (void)remove(SONG_MAP_TMP);
     FILE *fp = fopen(SONG_MAP_TMP, "wb");
     if (!fp) return;
@@ -1034,12 +1152,14 @@ static void song_map_compact_locked(void)
         .version = SONG_MAP_VERSION,
         .count = (uint32_t)s_song_map_count,
     };
+    uint8_t *vbuf = save_vbuf_attach(fp);
     bool ok = fwrite(&h, 1, sizeof(h), fp) == sizeof(h);
     if (ok && s_song_map_count) {
         ok = fwrite(s_song_map, sizeof(song_map_entry_t), s_song_map_count,
                     fp) == s_song_map_count;
     }
     if (fclose(fp) != 0) ok = false;
+    if (vbuf) heap_caps_free(vbuf);
     if (!ok) {
         (void)remove(SONG_MAP_TMP);
         return;
@@ -1050,6 +1170,47 @@ static void song_map_compact_locked(void)
             (void)remove(SONG_MAP_TMP);
         }
     }
+    s_song_map_dirty = false;
+}
+
+static void song_map_flush_locked(void)
+{
+    if (!s_song_map_dirty || !s_song_map_fp) return;
+
+    if (fseek(s_song_map_fp, 0, SEEK_END) != 0) return;
+    long end = ftell(s_song_map_fp);
+    if (end < (long)sizeof(song_map_header_t)) return;
+    uint32_t records = (uint32_t)((end - (long)sizeof(song_map_header_t)) /
+                                 (long)sizeof(song_map_entry_t));
+
+    /* Compact during a save when the append-only file has accumulated a lot
+     * of superseded records. */
+    if (records > (uint32_t)s_song_map_count + 64) {
+        song_map_compact_locked();
+        return;
+    }
+
+    song_map_header_t h = {
+        .magic = SONG_MAP_MAGIC,
+        .version = SONG_MAP_VERSION,
+        .count = records,
+    };
+    if (fseek(s_song_map_fp, 0, SEEK_SET) != 0 ||
+        fwrite(&h, 1, sizeof(h), s_song_map_fp) != sizeof(h)) {
+        return;
+    }
+    (void)fflush(s_song_map_fp);
+    (void)fsync(fileno(s_song_map_fp));
+    (void)fseek(s_song_map_fp, 0, SEEK_END);
+    s_song_map_dirty = false;
+}
+
+static void song_map_flush(void)
+{
+    if (!s_song_stats_lock) return;
+    if (xSemaphoreTake(s_song_stats_lock, portMAX_DELAY) != pdTRUE) return;
+    song_map_flush_locked();
+    xSemaphoreGive(s_song_stats_lock);
 }
 
 static void song_map_note_locked(const uint8_t hash[SONG_STAT_HASH_SIZE],
@@ -1096,10 +1257,6 @@ static void song_map_note_locked(const uint8_t hash[SONG_STAT_HASH_SIZE],
     snprintf(e->path, sizeof(e->path), "%s", path);
     song_map_append_locked(e);
     s_song_map_evictions++;
-    if (s_song_map_evictions >= 64) {
-        s_song_map_evictions = 0;
-        song_map_compact_locked();
-    }
 }
 
 static bool song_stats_has_hash_locked(const uint8_t hash[SONG_STAT_HASH_SIZE])
@@ -1199,8 +1356,10 @@ static ssize_t song_stats_find(const uint8_t hash[SONG_STAT_HASH_SIZE])
 static void song_stats_note_play(const char *path)
 {
     if (!ui.song_stats_enabled || !path || !s_song_stats_lock) return;
+    int64_t t0 = esp_timer_get_time();
     uint8_t hash[SONG_STAT_HASH_SIZE];
     if (!song_path_hash(path, hash)) return;
+    int64_t t1 = esp_timer_get_time();
 
     if (xSemaphoreTake(s_song_stats_lock, portMAX_DELAY) != pdTRUE) return;
     ssize_t idx = song_stats_find(hash);
@@ -1223,8 +1382,12 @@ static void song_stats_note_play(const char *path)
     listening_rank_invalidate();
     s_song_stats_dirty = true;
     xSemaphoreGive(s_song_stats_lock);
+    int64_t t2 = esp_timer_get_time();
 
     ESP_LOGI(TAG, "song count: path=%s count=%" PRIu32, path, count);
+    ESP_LOGI(TAG, "song stats note: hash=%lld us map=%lld us total=%lld us",
+             (long long)(t1 - t0), (long long)(t2 - t1),
+             (long long)(t2 - t0));
 }
 
 static void song_stats_save(void)
@@ -1247,12 +1410,14 @@ static void song_stats_save(void)
         xSemaphoreGive(s_song_stats_lock);
         return;
     }
+    uint8_t *vbuf = save_vbuf_attach(fp);
     bool ok = fwrite(&h, 1, sizeof(h), fp) == sizeof(h);
     if (ok && s_song_stats_count) {
         ok = fwrite(s_song_stats, sizeof(song_stat_t), s_song_stats_count, fp) ==
              s_song_stats_count;
     }
     if (fclose(fp) != 0) ok = false;
+    if (vbuf) heap_caps_free(vbuf);
 
     if (ok) {
         if (rename(SONG_STATS_TMP, SONG_STATS_FILE) != 0) {
@@ -1433,10 +1598,9 @@ static bool song_favorite_toggle_path(const char *path)
     listening_rank_invalidate();
     xSemaphoreGive(s_song_stats_lock);
 
-    /* This is an explicit user action, so persist immediately rather than
-     * waiting for the next playback autosave. */
-    song_stats_save();
-    ESP_LOGI(TAG, "favorite %s -> %d", path, (int)favorite);
+    /* Do not touch LittleFS from the UI callback while audio is playing.  The
+     * dirty flag is flushed by autosave/stop/uisave. */
+    ESP_LOGI(TAG, "favorite %s -> %d (deferred save)", path, (int)favorite);
     return favorite;
 }
 
@@ -1479,6 +1643,7 @@ static void save_all_littlefs_data(void)
 {
     playback_save();
     song_stats_save();
+    song_map_flush();
     autosave_mark();
 }
 
@@ -1554,6 +1719,7 @@ static void queue_save(void)
         .version = 1,
         .count = (uint32_t)ui.queue_count,
     };
+    uint8_t *vbuf = save_vbuf_attach(fp);
     bool ok = fwrite(&h, 1, sizeof(h), fp) == sizeof(h);
     for (size_t i = 0; ok && i < ui.queue_count; i++) {
         char path[512] = {0};
@@ -1561,6 +1727,7 @@ static void queue_save(void)
         ok = fwrite(path, 1, sizeof(path), fp) == sizeof(path);
     }
     fclose(fp);
+    if (vbuf) heap_caps_free(vbuf);
     if (!ok) {
         ESP_LOGW(TAG, "queue save failed");
         return;
@@ -1622,9 +1789,22 @@ static void queue_from_entries(void)
 {
     ui.queue_count = 0;
     if (!ui.queue) return;
-    for (size_t i = 0; i < ui.entry_count && ui.queue_count < MAX_QUEUE; i++) {
-        if (ui.entries[i].is_audio) {
-            ui.queue[ui.queue_count++] = ui.entries[i];
+
+    /* Follow the visible/playlist order, not the raw readdir array order. */
+    if (s_eligible_count > 0) {
+        for (size_t i = 0; i < s_eligible_count && ui.queue_count < MAX_QUEUE;
+             i++) {
+            size_t idx = s_eligible[i];
+            if (idx < ui.entry_count && ui.entries[idx].is_audio) {
+                ui.queue[ui.queue_count++] = ui.entries[idx];
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ui.entry_count && ui.queue_count < MAX_QUEUE;
+             i++) {
+            if (ui.entries[i].is_audio) {
+                ui.queue[ui.queue_count++] = ui.entries[i];
+            }
         }
     }
     queue_save();
@@ -1643,6 +1823,7 @@ typedef struct {
 
 static char (*s_lib_sources)[512];
 static size_t s_lib_count;
+static bool s_lib_file_valid;
 
 static void library_sources_save(void)
 {
@@ -1657,12 +1838,15 @@ static void library_sources_save(void)
         .version = 1,
         .count = (uint32_t)s_lib_count,
     };
+    uint8_t *vbuf = save_vbuf_attach(fp);
     bool ok = fwrite(&h, 1, sizeof(h), fp) == sizeof(h);
     for (size_t i = 0; ok && i < s_lib_count; i++) {
         ok = fwrite(s_lib_sources[i], 1, 512, fp) == 512;
     }
     fclose(fp);
+    if (vbuf) heap_caps_free(vbuf);
     if (ok) {
+        s_lib_file_valid = true;
         ESP_LOGI(TAG, "library sources saved: %u", (unsigned)s_lib_count);
     }
 }
@@ -1688,6 +1872,22 @@ static bool library_sources_add_path(const char *path, bool persist)
     return true;
 }
 
+static bool library_sources_remove_at(size_t index)
+{
+    if (!s_lib_sources || index >= s_lib_count) return false;
+    for (size_t i = index; i + 1 < s_lib_count; i++) {
+        memcpy(s_lib_sources[i], s_lib_sources[i + 1], 512);
+    }
+    s_lib_count--;
+    if (s_lib_count < MAX_LIB_SOURCES) {
+        memset(s_lib_sources[s_lib_count], 0, 512);
+    }
+    library_sources_save();
+    ESP_LOGI(TAG, "library source removed: index=%u remaining=%u",
+             (unsigned)index, (unsigned)s_lib_count);
+    return true;
+}
+
 static void library_sources_init(void)
 {
     if (!s_lib_sources) {
@@ -1696,6 +1896,7 @@ static void library_sources_init(void)
     }
     if (!s_lib_sources) return;
     s_lib_count = 0;
+    s_lib_file_valid = false;
 
     FILE *fp = fopen(LIB_SOURCES_FILE, "rb");
     if (fp) {
@@ -1703,6 +1904,7 @@ static void library_sources_init(void)
         if (fread(&h, 1, sizeof(h), fp) == sizeof(h) &&
             h.magic == LIB_SOURCES_MAGIC && h.version == 1 &&
             h.count <= MAX_LIB_SOURCES) {
+            s_lib_file_valid = true;
             for (uint32_t i = 0; i < h.count; i++) {
                 char path[512];
                 if (fread(path, 1, sizeof(path), fp) != sizeof(path)) break;
@@ -1716,7 +1918,7 @@ static void library_sources_init(void)
         fclose(fp);
     }
 
-    if (s_lib_count == 0) {
+    if (s_lib_count == 0 && !s_lib_file_valid) {
         snprintf(s_lib_sources[0], 512, "%s", pod_storage_music_root());
         s_lib_count = 1;
         library_sources_save();
@@ -1731,48 +1933,12 @@ static void now_lyrics_visual(void);
 static void build_lyrics_panel(void);
 static void lyrics_sync_update(void);
 static void lyrics_anim_stop(void);
+static void lyrics_clear_labels(void);
+static void lyrics_reset_progress(void);
 static void lyrics_parsed_clear(void);
 static void lyrics_parse(void);
 static void library_add_current_cb(lv_event_t *event);
 static void library_add_cancel_cb(lv_event_t *event);
-
-typedef struct {
-    FILE *fp;
-    uint8_t *out;
-    uint16_t w;
-    uint16_t h;
-} jpeg_io_t;
-
-static size_t jpeg_in_cb(JDEC *jd, uint8_t *buff, size_t ndata)
-{
-    jpeg_io_t *io = (jpeg_io_t *)jd->device;
-    if (!io || !io->fp) return 0;
-    if (buff) return fread(buff, 1, ndata, io->fp);
-    if (fseek(io->fp, (long)ndata, SEEK_CUR) != 0) return 0;
-    return ndata;
-}
-
-static int jpeg_out_cb(JDEC *jd, void *bitmap, JRECT *rect)
-{
-    jpeg_io_t *io = (jpeg_io_t *)jd->device;
-    if (!io || !io->out) return 0;
-
-    uint16_t w = (uint16_t)(rect->right - rect->left + 1);
-    uint16_t h = (uint16_t)(rect->bottom - rect->top + 1);
-    if ((uint32_t)rect->left + w > io->w ||
-        (uint32_t)rect->top + h > io->h) {
-        return 0;
-    }
-
-    const uint8_t *src = (const uint8_t *)bitmap;
-    for (uint16_t y = 0; y < h; y++) {
-        uint8_t *dst = io->out + ((size_t)(rect->top + y) * io->w +
-                                   rect->left) * 3;
-        /* TJPGD already emits B,G,R, matching LVGL's RGB888 memory order. */
-        memcpy(dst, src + (size_t)y * w * 3, (size_t)w * 3);
-    }
-    return 1;
-}
 
 static void fit_dim(uint16_t sw, uint16_t sh, uint16_t max_w, uint16_t max_h,
                     uint16_t *dw, uint16_t *dh)
@@ -1870,63 +2036,44 @@ static void cover_theme_colors(const uint8_t *data, uint16_t w, uint16_t h,
 }
 
 /* Decode the cover on the metadata worker, then box-filter it to exactly
- * COVER_SIZE x COVER_SIZE.  The UI receives a plain RGB888 image, so it never
- * runs a transformed layer or touches the SD card while audio is playing. */
-static uint8_t *decode_cover_jpeg(const char *path, uint16_t *w_out,
-                                  uint16_t *h_out, size_t *size_out,
-                                  uint8_t **large_out, uint16_t *lw_out,
-                                  uint16_t *lh_out, size_t *lsize_out)
+ * COVER_SIZE x COVER_SIZE.  stb_image handles baseline/progressive JPEG and
+ * PNG, and its allocations go to PSRAM.  The UI receives a plain RGB888 image,
+ * so it never runs a transformed layer or touches the SD card while playing. */
+static uint8_t *decode_cover_image(const uint8_t *data, size_t len,
+                                   uint16_t *w_out, uint16_t *h_out,
+                                   size_t *size_out, uint8_t **large_out,
+                                   uint16_t *lw_out, uint16_t *lh_out,
+                                   size_t *lsize_out)
 {
     if (large_out) *large_out = NULL;
     if (lw_out) *lw_out = 0;
     if (lh_out) *lh_out = 0;
     if (lsize_out) *lsize_out = 0;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-
-    void *work = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!work) work = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!work) {
-        fclose(fp);
+    if (!data || len == 0 || len > 0x7FFFFFFFu) {
         return NULL;
     }
 
-    jpeg_io_t io = {.fp = fp};
-    JDEC jd;
-    JRESULT rc = jd_prepare(&jd, jpeg_in_cb, work, 4096, &io);
-    if (rc != JDR_OK || jd.width == 0 || jd.height == 0) {
-        heap_caps_free(work);
-        fclose(fp);
+    int src_w_i = 0, src_h_i = 0, comp = 0;
+    stbi_uc *decoded = stbi_load_from_memory(data, (int)len, &src_w_i,
+                                             &src_h_i, &comp, 3);
+    (void)comp;
+    if (!decoded || src_w_i <= 0 || src_h_i <= 0 ||
+        src_w_i > 4096 || src_h_i > 4096) {
+        ESP_LOGW(TAG, "cover decode failed: %dx%d (%s)", src_w_i, src_h_i,
+                 stbi_failure_reason() ? stbi_failure_reason() : "?");
+        if (decoded) heap_caps_free(decoded);
         return NULL;
     }
 
-    uint16_t src_w = jd.width;
-    uint16_t src_h = jd.height;
-    /* Decode full-size: TJPGD's 1/2 scaling path only adjusts the output
-     * rectangle, not the MCU bitmap, so it produces a tiled/sheared image. */
-    uint16_t dec_w = src_w;
-    uint16_t dec_h = src_h;
-    uint8_t tjpgd_scale = 0;
+    uint16_t src_w = (uint16_t)src_w_i;
+    uint16_t src_h = (uint16_t)src_h_i;
+    size_t dec_size = (size_t)src_w * src_h * 3;
 
-    size_t dec_size = (size_t)dec_w * dec_h * 3;
-    uint8_t *decoded = heap_caps_malloc(dec_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!decoded) {
-        heap_caps_free(work);
-        fclose(fp);
-        return NULL;
-    }
-
-    io.out = decoded;
-    io.w = dec_w;
-    io.h = dec_h;
-    rc = jd_decomp(&jd, jpeg_out_cb, tjpgd_scale);
-
-    heap_caps_free(work);
-    fclose(fp);
-
-    if (rc != JDR_OK) {
-        heap_caps_free(decoded);
-        return NULL;
+    /* stb outputs R,G,B; LVGL RGB888 memory order is B,G,R. */
+    for (size_t i = 0; i < (size_t)src_w * src_h; i++) {
+        uint8_t r = decoded[i * 3 + 0];
+        decoded[i * 3 + 0] = decoded[i * 3 + 2];
+        decoded[i * 3 + 2] = r;
     }
 
     uint16_t normal_w, normal_h;
@@ -1937,7 +2084,7 @@ static uint8_t *decode_cover_jpeg(const char *path, uint16_t *w_out,
         heap_caps_free(decoded);
         return NULL;
     }
-    downscale_bgr(decoded, dec_w, dec_h, out, normal_w, normal_h);
+    downscale_bgr(decoded, src_w, src_h, out, normal_w, normal_h);
 
     /* Pure-cover source: fit inside 460x460, preserving aspect ratio.  Never
      * upscale smaller artwork (that was the source of the blur). */
@@ -1980,7 +2127,7 @@ static void apply_ready_metadata(void)
     if (!s_meta_ready || !s_meta_lock) return;
     if (xSemaphoreTake(s_meta_lock, 0) != pdTRUE) return;
 
-    pod_metadata_t meta = s_meta_result;
+    ui_meta_t meta = s_meta_result;
     uint32_t seq = s_meta_seq;
     char *lyrics = s_meta_result.lyrics;
     s_meta_result.lyrics = NULL;
@@ -2013,6 +2160,9 @@ static void apply_ready_metadata(void)
         return;
     }
 
+    bool resume_lyrics = s_resume_lyrics;
+    s_resume_lyrics = false;
+
     if (meta.title[0]) {
         snprintf(ui.now_title, sizeof(ui.now_title), "%s", meta.title);
         ui.has_meta = true;
@@ -2037,7 +2187,11 @@ static void apply_ready_metadata(void)
     ui.has_lyrics = lyrics != NULL && ui.lyrics_len > 0;
     lyrics_parsed_clear();
     if (ui.has_lyrics) lyrics_parse();
-    if (!ui.has_lyrics) ui.lyrics_page = false;
+    if (!ui.has_lyrics) {
+        ui.lyrics_page = false;
+    } else if (resume_lyrics && ui.tab == 0) {
+        ui.lyrics_page = true;
+    }
 
     if (ui.np_cover_img) lv_image_set_src(ui.np_cover_img, NULL);
     cover_retire(ui.cover_data);
@@ -2055,77 +2209,459 @@ static void apply_ready_metadata(void)
         ui.cover_bg2 = cover_bg2;
     }
     ui.has_cover = cover != NULL;
-    if (meta.cover_path[0]) {
-        snprintf(ui.cover_path, sizeof(ui.cover_path), "S:%s", meta.cover_path);
-    }
 
     ESP_LOGI(TAG, "metadata: title=%s artist=%s album=%s cover=%s raw=%" PRIu32
              "x%" PRIu32 " bg=%06" PRIx32 "/%06" PRIx32,
              ui.now_title, ui.now_artist, ui.now_album,
-             ui.cover_path, cover_w, cover_h, cover_bg1, cover_bg2);
+             cover ? "yes" : "no", cover_w, cover_h, cover_bg1, cover_bg2);
     apply_cover_background();
     if (ui.tab == 0 && ui.lyrics_page) pod_ui_rebuild();
     else if (ui.cover_only || ui.tab == 3) pod_ui_rebuild();
     else update_now_static();
 }
 
-static uint8_t *decode_probe_cover(uint8_t *data, size_t len,
+#define COVER_CACHE_DIR       POD_STORAGE_CACHE_ROOT "/art"
+#define COVER_CACHE_MAGIC     0x43565243u /* "CVRC" */
+#define COVER_CACHE_VERSION   1
+#define COVER_CACHE_MAX_FILES 1024
+#define COVER_CACHE_MAX_BYTES (1024ULL * 1024ULL * 1024ULL)
+/* Prune in batches instead of rescanning the whole directory on every write. */
+#define COVER_CACHE_PRUNE_SLACK 128
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint16_t normal_w;
+    uint16_t normal_h;
+    uint16_t large_w;
+    uint16_t large_h;
+    uint32_t normal_size;
+    uint32_t large_size;
+} cover_cache_header_t;
+
+static bool cover_cache_path(const uint8_t *data, size_t len, char *out,
+                             size_t out_len)
+{
+    uint8_t digest[32];
+    size_t digest_len = 0;
+    if (!data || !len || !out) return false;
+    if (psa_crypto_init() != PSA_SUCCESS) return false;
+    if (psa_hash_compute(PSA_ALG_SHA_256, data, len, digest,
+                         sizeof(digest), &digest_len) != PSA_SUCCESS ||
+        digest_len != sizeof(digest)) {
+        return false;
+    }
+
+    char hex[65];
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        snprintf(hex + i * 2, sizeof(hex) - i * 2, "%02x", digest[i]);
+    }
+    snprintf(out, out_len, "%s/%s.bin", COVER_CACHE_DIR, hex);
+    return true;
+}
+
+static uint32_t s_cover_cache_count;
+static uint64_t s_cover_cache_bytes;
+
+typedef struct {
+    char path[512];
+    time_t mtime;
+    uint32_t size;
+} cover_cache_entry_t;
+
+static bool cover_cache_name_ok(const char *name)
+{
+    size_t len = strlen(name);
+    return len >= 4 && strcasecmp(name + len - 4, ".bin") == 0;
+}
+
+static int cover_cache_entry_cmp(const void *a, const void *b)
+{
+    const cover_cache_entry_t *ea = a;
+    const cover_cache_entry_t *eb = b;
+    if (ea->mtime < eb->mtime) return -1;
+    if (ea->mtime > eb->mtime) return 1;
+    return strcmp(ea->path, eb->path);
+}
+
+/* Refresh the count/byte totals.  This is called once when the writer starts
+ * and after a prune, not on every cover write. */
+static void cover_cache_rescan(void)
+{
+    DIR *dir = opendir(COVER_CACHE_DIR);
+    if (!dir) {
+        s_cover_cache_count = 0;
+        s_cover_cache_bytes = 0;
+        return;
+    }
+
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
+            !cover_cache_name_ok(ent->d_name)) {
+            continue;
+        }
+        char full[512];
+        int n = snprintf(full, sizeof(full), "%s/%s", COVER_CACHE_DIR,
+                         ent->d_name);
+        if (n < 0 || n >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        count++;
+        bytes += (uint64_t)st.st_size;
+    }
+    closedir(dir);
+    s_cover_cache_count = count;
+    s_cover_cache_bytes = bytes;
+}
+
+static void cover_cache_prune(void)
+{
+    if (s_cover_cache_count <= COVER_CACHE_MAX_FILES &&
+        s_cover_cache_bytes <= COVER_CACHE_MAX_BYTES) {
+        return;
+    }
+
+    cover_cache_rescan();
+    if (s_cover_cache_count <= COVER_CACHE_MAX_FILES &&
+        s_cover_cache_bytes <= COVER_CACHE_MAX_BYTES) {
+        return;
+    }
+
+    DIR *dir = opendir(COVER_CACHE_DIR);
+    if (!dir) return;
+    cover_cache_entry_t *entries = heap_caps_calloc(
+        s_cover_cache_count, sizeof(*entries), MALLOC_CAP_SPIRAM);
+    if (!entries) {
+        closedir(dir);
+        return;
+    }
+
+    size_t n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && n < s_cover_cache_count) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
+            !cover_cache_name_ok(ent->d_name)) {
+            continue;
+        }
+        char full[512];
+        int len = snprintf(full, sizeof(full), "%s/%s", COVER_CACHE_DIR,
+                           ent->d_name);
+        if (len < 0 || len >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(entries[n].path, sizeof(entries[n].path), "%s", full);
+        entries[n].mtime = st.st_mtime;
+        entries[n].size = (uint32_t)st.st_size;
+        n++;
+    }
+    closedir(dir);
+
+    qsort(entries, n, sizeof(*entries), cover_cache_entry_cmp);
+    uint32_t count = (uint32_t)n;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; i++) bytes += entries[i].size;
+
+    /* Delete oldest files until both the count and byte limits fit. */
+    for (size_t i = 0;
+         i < n && (count > COVER_CACHE_MAX_FILES ||
+                   bytes > COVER_CACHE_MAX_BYTES); i++) {
+        if (remove(entries[i].path) == 0) {
+            count--;
+            bytes -= entries[i].size;
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    heap_caps_free(entries);
+    s_cover_cache_count = count;
+    s_cover_cache_bytes = bytes;
+    ESP_LOGI(TAG, "cover cache pruned: %u files, %" PRIu64 " bytes",
+             (unsigned)count, bytes);
+}
+
+static bool cover_cache_load(const char *path, uint8_t **normal_out,
+                             uint16_t *nw_out, uint16_t *nh_out,
+                             size_t *nsize_out, uint8_t **large_out,
+                             uint16_t *lw_out, uint16_t *lh_out,
+                             size_t *lsize_out)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    cover_cache_header_t h;
+    bool ok = fread(&h, 1, sizeof(h), fp) == sizeof(h) &&
+              h.magic == COVER_CACHE_MAGIC &&
+              h.version == COVER_CACHE_VERSION &&
+              h.normal_w > 0 && h.normal_h > 0 &&
+              h.large_w > 0 && h.large_h > 0 &&
+              h.normal_w <= 512 && h.normal_h <= 512 &&
+              h.large_w <= 512 && h.large_h <= 512 &&
+              h.normal_size == (uint32_t)h.normal_w * h.normal_h * 3u &&
+              h.large_size == (uint32_t)h.large_w * h.large_h * 3u;
+    if (!ok) {
+        fclose(fp);
+        return false;
+    }
+
+    uint8_t *normal = heap_caps_malloc(h.normal_size, MALLOC_CAP_SPIRAM);
+    uint8_t *large = heap_caps_malloc(h.large_size, MALLOC_CAP_SPIRAM);
+    if (!normal || !large ||
+        fread(normal, 1, h.normal_size, fp) != h.normal_size ||
+        fread(large, 1, h.large_size, fp) != h.large_size) {
+        if (normal) heap_caps_free(normal);
+        if (large) heap_caps_free(large);
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+
+    *normal_out = normal;
+    *nw_out = h.normal_w;
+    *nh_out = h.normal_h;
+    *nsize_out = h.normal_size;
+    *large_out = large;
+    *lw_out = h.large_w;
+    *lh_out = h.large_h;
+    *lsize_out = h.large_size;
+    return true;
+}
+
+typedef struct {
+    char path[128];
+    uint8_t *normal;
+    uint16_t nw;
+    uint16_t nh;
+    size_t nsize;
+    uint8_t *large;
+    uint16_t lw;
+    uint16_t lh;
+    size_t lsize;
+} cover_cache_job_t;
+
+static QueueHandle_t s_cover_cache_q;
+
+static void cover_cache_job_free(cover_cache_job_t *job)
+{
+    if (!job) return;
+    if (job->normal) heap_caps_free(job->normal);
+    if (job->large) heap_caps_free(job->large);
+    memset(job, 0, sizeof(*job));
+}
+
+static bool cover_cache_write_job(const cover_cache_job_t *job)
+{
+    if (!job || !job->path[0] || !job->normal || !job->large ||
+        !job->nsize || !job->lsize) {
+        return false;
+    }
+    cover_cache_header_t h = {
+        .magic = COVER_CACHE_MAGIC,
+        .version = COVER_CACHE_VERSION,
+        .normal_w = job->nw,
+        .normal_h = job->nh,
+        .large_w = job->lw,
+        .large_h = job->lh,
+        .normal_size = (uint32_t)job->nsize,
+        .large_size = (uint32_t)job->lsize,
+    };
+
+    FILE *fp = fopen(job->path, "wb");
+    if (!fp) return false;
+    setvbuf(fp, nullptr, _IONBF, 512);
+    bool ok = fwrite(&h, 1, sizeof(h), fp) == sizeof(h);
+
+    const uint8_t *parts[] = {job->normal, job->large};
+    size_t sizes[] = {job->nsize, job->lsize};
+    for (size_t p = 0; ok && p < 2; p++) {
+        size_t off = 0;
+        while (ok && off < sizes[p]) {
+            /* Keep each SD transaction short and yield between chunks.  This
+             * can run while audio is playing without monopolizing the bus. */
+            size_t n = sizes[p] - off;
+            if (n > 4096) n = 4096;
+            ok = fwrite(parts[p] + off, 1, n, fp) == n;
+            off += n;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    fclose(fp);
+    if (!ok) {
+        (void)remove(job->path);
+        return false;
+    }
+
+    s_cover_cache_count++;
+    s_cover_cache_bytes += sizeof(h) + job->nsize + job->lsize;
+    if (s_cover_cache_count > COVER_CACHE_MAX_FILES + COVER_CACHE_PRUNE_SLACK ||
+        s_cover_cache_bytes >
+            COVER_CACHE_MAX_BYTES +
+                (uint64_t)COVER_CACHE_PRUNE_SLACK * 800ULL * 1024ULL) {
+        cover_cache_prune();
+    }
+    return true;
+}
+
+static void cover_cache_enqueue(const char *path, const uint8_t *normal,
+                                uint16_t nw, uint16_t nh, size_t nsize,
+                                const uint8_t *large, uint16_t lw, uint16_t lh,
+                                size_t lsize)
+{
+    if (!s_cover_cache_q || !path || !normal || !large ||
+        !nsize || !lsize) {
+        return;
+    }
+
+    cover_cache_job_t job = {0};
+    snprintf(job.path, sizeof(job.path), "%s", path);
+    job.normal = heap_caps_malloc(nsize, MALLOC_CAP_SPIRAM);
+    job.large = heap_caps_malloc(lsize, MALLOC_CAP_SPIRAM);
+    if (!job.normal || !job.large) {
+        cover_cache_job_free(&job);
+        return;
+    }
+    memcpy(job.normal, normal, nsize);
+    memcpy(job.large, large, lsize);
+    job.nw = nw;
+    job.nh = nh;
+    job.nsize = nsize;
+    job.lw = lw;
+    job.lh = lh;
+    job.lsize = lsize;
+
+    if (xQueueSend(s_cover_cache_q, &job, 0) == pdTRUE) return;
+
+    /* Keep the queue bounded: drop the oldest pending cover when the user
+     * skips tracks faster than the writer can flush them. */
+    cover_cache_job_t old;
+    if (xQueueReceive(s_cover_cache_q, &old, 0) == pdTRUE) {
+        cover_cache_job_free(&old);
+    }
+    if (xQueueSend(s_cover_cache_q, &job, 0) != pdTRUE) {
+        cover_cache_job_free(&job);
+    }
+}
+
+static void cover_cache_worker(void *arg)
+{
+    (void)arg;
+    cover_cache_rescan();
+    cover_cache_prune();
+    for (;;) {
+        cover_cache_job_t job;
+        if (xQueueReceive(s_cover_cache_q, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        /* Write immediately, but in small chunks with a delay after each one.
+         * Continuous playback and cache persistence no longer conflict. */
+        bool ok = cover_cache_write_job(&job);
+        if (ok) {
+            ESP_LOGI(TAG, "cover cache stored: %s", job.path);
+        }
+        cover_cache_job_free(&job);
+    }
+}
+
+static void cover_cache_worker_start(void)
+{
+    if (s_cover_cache_q) return;
+    s_cover_cache_q = xQueueCreate(2, sizeof(cover_cache_job_t));
+    if (!s_cover_cache_q) return;
+    if (xTaskCreatePinnedToCore(cover_cache_worker, "covercache", 4096, NULL,
+                                1, NULL, 1) != pdPASS) {
+        vQueueDelete(s_cover_cache_q);
+        s_cover_cache_q = NULL;
+    }
+}
+
+static uint8_t *decode_probe_cover(const uint8_t *data, size_t len,
                                    uint16_t *w_out, uint16_t *h_out,
                                    size_t *size_out, uint8_t **large_out,
                                    uint16_t *lw_out, uint16_t *lh_out,
                                    size_t *lsize_out)
 {
-    if (!data || len == 0) return NULL;
-
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "%s/probe_cover.jpg", POD_STORAGE_CACHE_ROOT);
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) return NULL;
-    size_t written = fwrite(data, 1, len, fp);
-    fclose(fp);
-    if (written != len) {
-        (void)remove(tmp);
-        return NULL;
+    char cache_path[128];
+    bool cacheable = cover_cache_path(data, len, cache_path,
+                                      sizeof(cache_path));
+    if (cacheable) {
+        uint8_t *normal = NULL;
+        uint16_t nw = 0, nh = 0, lw = 0, lh = 0;
+        size_t nsize = 0, lsize = 0;
+        uint8_t *large = NULL;
+        if (cover_cache_load(cache_path, &normal, &nw, &nh, &nsize, &large,
+                             &lw, &lh, &lsize)) {
+            ESP_LOGI(TAG, "cover cache hit: %s", cache_path);
+            *w_out = nw;
+            *h_out = nh;
+            *size_out = nsize;
+            *large_out = large;
+            *lw_out = lw;
+            *lh_out = lh;
+            *lsize_out = lsize;
+            return normal;
+        }
     }
 
-    uint8_t *cover = decode_cover_jpeg(tmp, w_out, h_out, size_out,
-                                       large_out, lw_out, lh_out, lsize_out);
-    (void)remove(tmp);
+    uint8_t *cover = decode_cover_image(data, len, w_out, h_out, size_out,
+                                        large_out, lw_out, lh_out, lsize_out);
+    if (cover && cacheable && large_out && *large_out) {
+        cover_cache_enqueue(cache_path, cover, *w_out, *h_out, *size_out,
+                            *large_out, *lw_out, *lh_out, *lsize_out);
+    }
     return cover;
 }
 
-static void play_worker_task(void *arg)
+static void image_job_free(image_job_t *job)
+{
+    if (!job) return;
+    if (job->cover) heap_caps_free(job->cover);
+    if (job->lyrics) heap_caps_free(job->lyrics);
+    memset(job, 0, sizeof(*job));
+}
+
+static bool image_job_send(image_job_t *job)
+{
+    if (!s_image_queue || !job) return false;
+    if (xQueueSend(s_image_queue, job, 0) == pdTRUE) {
+        memset(job, 0, sizeof(*job));
+        return true;
+    }
+
+    image_job_t old;
+    if (xQueueReceive(s_image_queue, &old, 0) == pdTRUE) {
+        image_job_free(&old);
+    }
+    if (xQueueSend(s_image_queue, job, 0) == pdTRUE) {
+        memset(job, 0, sizeof(*job));
+        return true;
+    }
+    return false;
+}
+
+static void image_worker_task(void *arg)
 {
     (void)arg;
-    play_req_t req;
     for (;;) {
-        if (xQueueReceive(s_play_queue, &req, portMAX_DELAY) != pdTRUE) {
+        image_job_t job;
+        if (xQueueReceive(s_image_queue, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (job.seq != s_play_seq) {
+            image_job_free(&job);
             continue;
         }
 
-        /* Stop the old stream before reading metadata/cover from the same SD
-         * card.  Starting the new decoder after those reads means UI-driven
-         * I/O can never starve the audio decode task. */
-        (void)pod_audio_stop();
-
-        pod_metadata_t meta = {0};
-        esp_err_t probe_err = pod_audio_probe(req.path);
-        bool ok = probe_err == ESP_OK;
-        const pod_audio_metadata_t *pm = pod_audio_probe_meta();
-        if (ok && pm) {
-            snprintf(meta.title, sizeof(meta.title), "%s", pm->title);
-            snprintf(meta.artist, sizeof(meta.artist), "%s", pm->artist);
-            snprintf(meta.album, sizeof(meta.album), "%s", pm->album);
-            if (pm->lyrics && pm->lyrics_len) {
-                meta.lyrics = heap_caps_malloc(pm->lyrics_len + 1,
-                                               MALLOC_CAP_SPIRAM);
-                if (meta.lyrics) {
-                    memcpy(meta.lyrics, pm->lyrics, pm->lyrics_len);
-                    meta.lyrics[pm->lyrics_len] = '\0';
-                    meta.lyrics_len = pm->lyrics_len;
-                }
-            }
-        }
+        ui_meta_t meta = {0};
+        snprintf(meta.title, sizeof(meta.title), "%s", job.title);
+        snprintf(meta.artist, sizeof(meta.artist), "%s", job.artist);
+        snprintf(meta.album, sizeof(meta.album), "%s", job.album);
+        meta.lyrics = job.lyrics;
+        meta.lyrics_len = job.lyrics_len;
+        job.lyrics = NULL;
+        job.lyrics_len = 0;
 
         uint8_t *cover = NULL;
         uint16_t cover_w = 0, cover_h = 0;
@@ -2134,8 +2670,8 @@ static void play_worker_task(void *arg)
         uint16_t cover_lw = 0, cover_lh = 0;
         size_t cover_lsize = 0;
         uint32_t cover_bg1 = C_BG, cover_bg2 = 0x151318;
-        if (ok && pm && pm->cover && pm->cover_len) {
-            cover = decode_probe_cover(pm->cover, pm->cover_len,
+        if (job.cover && job.cover_len) {
+            cover = decode_probe_cover(job.cover, job.cover_len,
                                        &cover_w, &cover_h, &cover_size,
                                        &cover_large, &cover_lw, &cover_lh,
                                        &cover_lsize);
@@ -2144,26 +2680,33 @@ static void play_worker_task(void *arg)
                                    &cover_bg1, &cover_bg2);
             }
         }
-        pod_audio_probe_clear();
 
-        /* If the user picked another track while metadata was being read,
-         * do not stop the current decoder for this stale request. */
-        play_req_t pending;
-        if (xQueuePeek(s_play_queue, &pending, 0) == pdTRUE &&
-            pending.seq != req.seq) {
+        /* The user may have skipped while the image was decoding. */
+        if (job.seq != s_play_seq) {
             if (cover) heap_caps_free(cover);
             if (cover_large) heap_caps_free(cover_large);
             if (meta.lyrics) heap_caps_free(meta.lyrics);
+            image_job_free(&job);
             continue;
         }
 
-        if (ok && s_meta_lock) {
+        if (s_meta_lock) {
             xSemaphoreTake(s_meta_lock, portMAX_DELAY);
+            /* Re-check after taking the lock: a new track may have started
+             * while the image was decoding. */
+            if (job.seq != s_play_seq) {
+                xSemaphoreGive(s_meta_lock);
+                if (cover) heap_caps_free(cover);
+                if (cover_large) heap_caps_free(cover_large);
+                if (meta.lyrics) heap_caps_free(meta.lyrics);
+                image_job_free(&job);
+                continue;
+            }
             if (s_meta_cover) heap_caps_free(s_meta_cover);
             if (s_meta_cover_large) heap_caps_free(s_meta_cover_large);
             if (s_meta_result.lyrics) heap_caps_free(s_meta_result.lyrics);
             s_meta_result = meta;
-            s_meta_seq = req.seq;
+            s_meta_seq = job.seq;
             s_meta_cover = cover;
             s_meta_cover_w = cover_w;
             s_meta_cover_h = cover_h;
@@ -2181,23 +2724,95 @@ static void play_worker_task(void *arg)
             if (cover_large) heap_caps_free(cover_large);
             if (meta.lyrics) heap_caps_free(meta.lyrics);
         }
+        image_job_free(&job);
+    }
+}
 
-        /* Both data files are persisted only at safe points: the old stream
-         * has already been stopped and the new one has not started yet. */
+static void image_worker_start(void)
+{
+    if (s_image_queue) return;
+    s_image_queue = xQueueCreate(2, sizeof(image_job_t));
+    if (!s_image_queue) return;
+    if (xTaskCreatePinnedToCore(image_worker_task, "coverimg", 8192, NULL,
+                                3, NULL, 1) != pdPASS) {
+        vQueueDelete(s_image_queue);
+        s_image_queue = NULL;
+    }
+}
+
+static void play_worker_task(void *arg)
+{
+    (void)arg;
+    play_req_t req;
+    for (;;) {
+        if (xQueueReceive(s_play_queue, &req, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        /* Stop the old stream before reading metadata/cover from the same SD
+         * card.  Starting the new decoder after those reads means UI-driven
+         * I/O can never starve the audio decode task. */
+        (void)pod_audio_stop();
+
+        /* Repeat-one / same-track restart already has valid cover and lyrics.
+         * Reopen the decoder but skip probe, JPEG decode and lyric copy. */
+        if (req.reuse_meta) {
+            if (ui.song_stats_enabled) {
+                song_stats_note_play(req.path);
+            }
+            if (autosave_due()) {
+                playback_save_fields(req.path, ui.now_title, ui.now_artist,
+                                     ui.now_album, ui.play_count);
+                if (ui.song_stats_enabled) song_stats_save();
+                autosave_mark();
+            }
+            pod_audio_set_meta_capture(false);
+            esp_err_t err = pod_audio_play(req.path);
+            pod_audio_set_meta_capture(true);
+            if (err != ESP_OK) {
+                s_resume_lyrics = false;
+                ESP_LOGE(TAG, "replay %s: %s", req.path, esp_err_to_name(err));
+            }
+            continue;
+        }
+
         if (ui.song_stats_enabled) {
             song_stats_note_play(req.path);
         }
-        if (autosave_due()) {
-            playback_save_fields(req.path, meta.title, meta.artist, meta.album,
-                                 ui.play_count);
-            if (ui.song_stats_enabled) song_stats_save();
-            autosave_mark();
-        }
 
+        /* Start playback first.  Decoder open() reports metadata through
+         * on_meta synchronously, so the worker can pick it up immediately
+         * after begin() without a second parse-only pass. */
         esp_err_t err = pod_audio_play(req.path);
         if (err != ESP_OK) {
+            s_resume_lyrics = false;
             ESP_LOGE(TAG, "play %s: %s", req.path, esp_err_to_name(err));
+            continue;
         }
+
+        pod_audio_metadata_t pm = {0};
+        bool have_meta = pod_audio_take_play_meta(&pm);
+        image_job_t job = {.seq = req.seq};
+        if (have_meta) {
+            snprintf(job.title, sizeof(job.title), "%s", pm.title);
+            snprintf(job.artist, sizeof(job.artist), "%s", pm.artist);
+            snprintf(job.album, sizeof(job.album), "%s", pm.album);
+            job.lyrics = pm.lyrics;
+            job.lyrics_len = pm.lyrics_len;
+            pm.lyrics = NULL;
+            pm.lyrics_len = 0;
+            job.cover = pm.cover;
+            job.cover_len = pm.cover_len;
+            pm.cover = NULL;
+            pm.cover_len = 0;
+
+            if (!image_job_send(&job)) {
+                image_job_free(&job);
+            }
+        } else {
+            s_resume_lyrics = false;
+        }
+        pod_audio_play_meta_clear(&pm);
     }
 }
 
@@ -2207,11 +2822,26 @@ static void stop_for_track_change(void)
     if (old_state == POD_AUDIO_PLAYING || old_state == POD_AUDIO_PAUSED) {
         (void)pod_audio_stop();
     }
+    pod_dac2_reset();
+
+    /* The decoder is now stopped, so this is a safe point to flush data
+     * without contending with SD audio reads. */
+    if (autosave_due() && (ui.play_dirty || s_song_stats_dirty)) {
+        save_all_littlefs_data();
+    }
 }
 
 static void start_play_path(const char *path)
 {
     if (!path || !path[0]) return;
+    const uint32_t play_seq = ++s_play_seq;
+
+    /* Repeat-one, or manually restarting the same track, can keep the decoded
+     * cover and lyrics.  Re-probing and re-decoding a 600x600 JPEG just to
+     * play the same file again is unnecessary SD/CPU work. */
+    bool reuse_meta = strcmp(ui.now_path, path) == 0 &&
+                      (ui.has_meta || ui.has_cover || ui.has_lyrics);
+
     pod_audio_clear_eos();
     /* Stop the old decoder before touching metadata/cover.  Pausing it would
      * keep its SD read path and decode task alive while probe/cover reads the
@@ -2223,36 +2853,41 @@ static void start_play_path(const char *path)
     ui.play_dirty = true;
     ui.last_play_change_us = esp_timer_get_time();
 
-    if (ui.np_cover_img) lv_image_set_src(ui.np_cover_img, NULL);
-    cover_retire(ui.cover_data);
-    cover_retire(ui.cover_large_data);
-    ui.cover_data = NULL;
-    ui.cover_w = ui.cover_h = 0;
-    ui.cover_size = 0;
-    ui.cover_large_data = NULL;
-    ui.cover_large_w = ui.cover_large_h = 0;
-    ui.cover_large_size = 0;
-    ui.has_meta = false;
-    ui.has_cover = false;
-    ui.has_lyrics = false;
-    ui.lyrics_page = false;
-    lyrics_anim_stop();
-    if (ui.np_lyrics_text) lv_label_set_text(ui.np_lyrics_text, "");
-    if (ui.lyrics) {
-        heap_caps_free(ui.lyrics);
-        ui.lyrics = NULL;
-        ui.lyrics_len = 0;
+    if (!reuse_meta) {
+        if (ui.tab == 0 && ui.lyrics_page) s_resume_lyrics = true;
+        ui.lyrics_page = false;
+        if (ui.np_cover_img) lv_image_set_src(ui.np_cover_img, NULL);
+        cover_retire(ui.cover_data);
+        cover_retire(ui.cover_large_data);
+        ui.cover_data = NULL;
+        ui.cover_w = ui.cover_h = 0;
+        ui.cover_size = 0;
+        ui.cover_large_data = NULL;
+        ui.cover_large_w = ui.cover_large_h = 0;
+        ui.cover_large_size = 0;
+        ui.has_meta = false;
+        ui.has_cover = false;
+        ui.has_lyrics = false;
+        lyrics_anim_stop();
+        lyrics_clear_labels();
+        if (ui.lyrics) {
+            heap_caps_free(ui.lyrics);
+            ui.lyrics = NULL;
+            ui.lyrics_len = 0;
+        }
+        if (s_lyrics_display) {
+            heap_caps_free(s_lyrics_display);
+            s_lyrics_display = NULL;
+        }
+        lyrics_parsed_clear();
+        title_from_path(ui.now_path, ui.now_title, sizeof(ui.now_title));
+        parent_name(ui.now_path, ui.now_artist, sizeof(ui.now_artist));
+        ui.now_album[0] = '\0';
+        update_now_static();
+    } else {
+        /* Keep the current cover/lyrics; restart the timeline from zero. */
+        lyrics_reset_progress();
     }
-    if (s_lyrics_display) {
-        heap_caps_free(s_lyrics_display);
-        s_lyrics_display = NULL;
-    }
-    lyrics_parsed_clear();
-    ui.cover_path[0] = '\0';
-    title_from_path(ui.now_path, ui.now_title, sizeof(ui.now_title));
-    parent_name(ui.now_path, ui.now_artist, sizeof(ui.now_artist));
-    ui.now_album[0] = '\0';
-    update_now_static();
 
     if (s_meta_lock) {
         xSemaphoreTake(s_meta_lock, portMAX_DELAY);
@@ -2282,7 +2917,8 @@ static void start_play_path(const char *path)
 
     play_req_t req;
     snprintf(req.path, sizeof(req.path), "%s", path);
-    req.seq = ++s_play_seq;
+    req.seq = play_seq;
+    req.reuse_meta = reuse_meta;
     if (xQueueOverwrite(s_play_queue, &req) != pdTRUE) {
         ESP_LOGW(TAG, "play request dropped");
     }
@@ -2431,6 +3067,170 @@ static void indev_activity_cb(lv_event_t *event)
     /* Touch is disabled while the screen is off or while the pure-cover page
      * has no menu open; this callback only feeds the idle timer. */
     ui.last_activity_us = esp_timer_get_time();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Battery gauge                                                              */
+/* -------------------------------------------------------------------------- */
+
+#define BAT_ADC_PIN 1 /* pinmap.txt: BAT_ADC_PIN */
+
+static adc_oneshot_unit_handle_t s_batt_adc;
+static adc_cali_handle_t s_batt_cali;
+static adc_channel_t s_batt_chan;
+static bool s_batt_ready;
+static int s_batt_icon = -1;
+static bool s_batt_low;
+static int64_t s_batt_next_us;
+
+typedef struct {
+    uint16_t mv;
+    uint8_t pct;
+} batt_point_t;
+
+/* Approximate 3.8 V nominal / 4.2 V full Li-ion discharge curve.  The ADC
+ * sees half of the pack voltage (0.5 divider). */
+static const batt_point_t kBattCurve[] = {
+    {3300, 0},   {3450, 5},   {3550, 12},  {3650, 25},
+    {3750, 40},  {3800, 50},  {3900, 65},  {4000, 80},
+    {4100, 91},  {4200, 100},
+};
+
+static int batt_percent_from_mv(int mv)
+{
+    if (mv <= kBattCurve[0].mv) return 0;
+    const size_t n = sizeof(kBattCurve) / sizeof(kBattCurve[0]);
+    if (mv >= kBattCurve[n - 1].mv) return 100;
+
+    for (size_t i = 1; i < n; i++) {
+        if (mv <= kBattCurve[i].mv) {
+            int lo_mv = kBattCurve[i - 1].mv;
+            int hi_mv = kBattCurve[i].mv;
+            int lo_pct = kBattCurve[i - 1].pct;
+            int hi_pct = kBattCurve[i].pct;
+            int span = hi_mv - lo_mv;
+            if (span <= 0) return hi_pct;
+            return lo_pct + (mv - lo_mv) * (hi_pct - lo_pct) / span;
+        }
+    }
+    return 100;
+}
+
+static int batt_icon_index(int pct)
+{
+    if (pct >= 88) return 4;
+    if (pct >= 63) return 3;
+    if (pct >= 38) return 2;
+    if (pct >= 13) return 1;
+    return 0;
+}
+
+static void batt_apply_icon(int pct)
+{
+    if (!ui.top_battery) return;
+
+    static const char *symbols[] = {
+        LV_SYMBOL_BATTERY_EMPTY,
+        LV_SYMBOL_BATTERY_1,
+        LV_SYMBOL_BATTERY_2,
+        LV_SYMBOL_BATTERY_3,
+        LV_SYMBOL_BATTERY_FULL,
+    };
+    int icon = batt_icon_index(pct);
+    lv_label_set_text_static(ui.top_battery, symbols[icon]);
+    set_label_font(ui.top_battery, F_SMALL, pct <= 15 ? C_ACCENT : C_MUTED);
+}
+
+static int batt_read_pin_mv(void)
+{
+    if (!s_batt_ready || !s_batt_adc) return -1;
+
+    int sum = 0;
+    int count = 0;
+    for (int i = 0; i < 8; i++) {
+        int raw = 0;
+        if (adc_oneshot_read(s_batt_adc, s_batt_chan, &raw) != ESP_OK) {
+            continue;
+        }
+        int mv = 0;
+        if (s_batt_cali) {
+            if (adc_cali_raw_to_voltage(s_batt_cali, raw, &mv) != ESP_OK) {
+                continue;
+            }
+        } else {
+            /* 12 dB attenuation has a nominal 3.1 V full scale. */
+            mv = raw * 3100 / 4095;
+        }
+        sum += mv;
+        count++;
+    }
+    return count ? sum / count : -1;
+}
+
+static void batt_update(bool force)
+{
+    int pin_mv = batt_read_pin_mv();
+    if (pin_mv < 0) return;
+
+    int pack_mv = pin_mv * 2;
+    int pct = batt_percent_from_mv(pack_mv);
+    int icon = batt_icon_index(pct);
+    bool low = pct <= 15;
+    if (!force && icon == s_batt_icon && low == s_batt_low) return;
+
+    s_batt_icon = icon;
+    s_batt_low = low;
+    batt_apply_icon(pct);
+    ESP_LOGI(TAG, "battery: %d mV -> %d%%", pack_mv, pct);
+}
+
+static void batt_init(void)
+{
+    adc_unit_t unit;
+    adc_channel_t channel;
+    esp_err_t err = adc_oneshot_io_to_channel(BAT_ADC_PIN, &unit, &channel);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC GPIO%d unavailable: %s", BAT_ADC_PIN,
+                 esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_unit_init_cfg_t unit_cfg = {.unit_id = unit};
+    err = adc_oneshot_new_unit(&unit_cfg, &s_batt_adc);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC init failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    err = adc_oneshot_config_channel(s_batt_adc, channel, &chan_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC channel config failed: %s",
+                 esp_err_to_name(err));
+        adc_oneshot_del_unit(s_batt_adc);
+        s_batt_adc = NULL;
+        return;
+    }
+
+    adc_cali_curve_fitting_config_t cal_cfg = {
+        .unit_id = unit,
+        .chan = channel,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    if (adc_cali_create_scheme_curve_fitting(&cal_cfg, &s_batt_cali) != ESP_OK) {
+        ESP_LOGW(TAG, "battery ADC calibration unavailable; using raw scale");
+        s_batt_cali = NULL;
+    }
+
+    s_batt_chan = channel;
+    s_batt_ready = true;
+    s_batt_next_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "battery ADC ready: GPIO%d, unit=%d, channel=%d",
+             BAT_ADC_PIN, (int)unit, (int)channel);
 }
 
 static void build_chrome(void)
@@ -2614,6 +3414,8 @@ static void path_label(const char *path)
 
 static void browser_parent_cb(lv_event_t *event);
 static void list_row_clicked_cb(lv_event_t *event);
+static void browser_pos_save(const char *path, int32_t scroll_y);
+static int32_t browser_pos_get(const char *path);
 static void list_bind_row(list_row_t *row, size_t index);
 static void list_rebuild_window(size_t first);
 static void list_scroll_cb(lv_event_t *event);
@@ -2693,6 +3495,9 @@ static void list_row_clicked_cb(lv_event_t *event)
     pod_dir_entry_t *e = &ui.entries[s_eligible[row->index]];
 
     if (e->is_dir) {
+        const char *current = (ui.tab == 1) ? ui.lib_cwd : ui.files_cwd;
+        int32_t scroll_y = s_list.list ? lv_obj_get_scroll_top(s_list.list) : 0;
+        browser_pos_save(current, scroll_y);
         if (ui.tab == 1) {
             snprintf(ui.lib_cwd, sizeof(ui.lib_cwd), "%s", e->path);
         } else {
@@ -2708,9 +3513,236 @@ static void list_row_clicked_cb(lv_event_t *event)
     }
 }
 
+static bool file_is_regular(const char *path)
+{
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool playlist_find_file(const char *dir, char *out, size_t out_len)
+{
+    const char *base = base_name(dir);
+    char candidate[512];
+
+#define CHECK_CAND(...) do { \
+        snprintf(candidate, sizeof(candidate), __VA_ARGS__); \
+        if (file_is_regular(candidate)) { \
+            snprintf(out, out_len, "%s", candidate); \
+            return true; \
+        } \
+    } while (0)
+
+    if (strcmp(dir, "/sdcard") == 0) {
+        CHECK_CAND("/sdcard/playlist/root.npl");
+    } else if (strncmp(dir, "/sdcard/", 8) == 0) {
+        CHECK_CAND("/sdcard/playlist/%s.npl", dir + 8);
+        CHECK_CAND("/sdcard/playlist/%s.m3u8", dir + 8);
+        CHECK_CAND("/sdcard/playlist/%s.m3u", dir + 8);
+    }
+    CHECK_CAND("/sdcard/playlist/%s.npl", base);
+    CHECK_CAND("/sdcard/playlist/%s.m3u8", base);
+    CHECK_CAND("/sdcard/playlist/%s.m3u", base);
+    CHECK_CAND("%s/%s.npl", dir, base);
+    CHECK_CAND("%s/playlist.npl", dir);
+    CHECK_CAND("%s/list.npl", dir);
+    CHECK_CAND("%s/%s.m3u8", dir, base);
+    CHECK_CAND("%s/%s.m3u", dir, base);
+    CHECK_CAND("%s/playlist.m3u8", dir);
+    CHECK_CAND("%s/playlist.m3u", dir);
+    /* Some generators put <folder>.npl next to the folder, not inside it. */
+    CHECK_CAND("%s.npl", dir);
+    CHECK_CAND("%s.m3u8", dir);
+    CHECK_CAND("%s.m3u", dir);
+#undef CHECK_CAND
+
+    return false;
+}
+
+static int playlist_match_entry(const char *dir, const char *line,
+                                const pod_dir_entry_t *entries, size_t count,
+                                const bool *used)
+{
+    char rel[512];
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
+    if (len == 0 || line[0] == '#') return -1;
+
+    const char *p = line;
+    if (len >= 7 && strncasecmp(p, "file://", 7) == 0) {
+        p += 7;
+        len -= 7;
+    }
+    while (len > 2 && p[0] == '.' && (p[1] == '/' || p[1] == '\\')) {
+        p += 2;
+        len -= 2;
+    }
+
+    char candidate[512];
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < sizeof(candidate); i++) {
+        candidate[o++] = (p[i] == '\\') ? '/' : p[i];
+    }
+    candidate[o] = '\0';
+    if (o == 0) return -1;
+
+    if (candidate[0] == '/') {
+        size_t clen = strlen(candidate);
+        if (clen >= sizeof(rel)) return -1;
+        memcpy(rel, candidate, clen + 1);
+    } else {
+        size_t dlen = strlen(dir);
+        size_t clen = strlen(candidate);
+        if (dlen + 1 + clen >= sizeof(rel)) return -1;
+        memcpy(rel, dir, dlen);
+        rel[dlen] = '/';
+        memcpy(rel + dlen + 1, candidate, clen + 1);
+    }
+
+    const char *want = base_name(candidate);
+    int name_match = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (used && used[i]) continue;
+        if (entries[i].is_dir) continue;
+        if (strcasecmp(entries[i].path, rel) == 0) return (int)i;
+        if (name_match < 0 && strcasecmp(entries[i].name, want) == 0) {
+            name_match = (int)i;
+        }
+    }
+    return name_match;
+}
+
+static void eligible_default(bool show_all)
+{
+    s_eligible_count = 0;
+    for (size_t i = 0; i < ui.entry_count && s_eligible_count < MAX_ROWS; i++) {
+        if (ui.entries[i].is_dir || show_all || ui.entries[i].is_audio) {
+            s_eligible[s_eligible_count++] = (uint16_t)i;
+        }
+    }
+}
+
+static void eligible_playlist(const char *path, bool show_all)
+{
+    if (show_all) {
+        eligible_default(true);
+        return;
+    }
+
+    char playlist[512];
+    if (!playlist_find_file(path, playlist, sizeof(playlist))) {
+        eligible_default(false);
+        return;
+    }
+
+    bool *used = heap_caps_calloc(ui.entry_count, sizeof(*used),
+                                  MALLOC_CAP_SPIRAM);
+    FILE *fp = fopen(playlist, "rb");
+    if (!used || !fp) {
+        if (used) heap_caps_free(used);
+        if (fp) fclose(fp);
+        eligible_default(false);
+        return;
+    }
+
+    s_eligible_count = 0;
+    /* Keep folders first so navigation stays stable. */
+    for (size_t i = 0; i < ui.entry_count && s_eligible_count < MAX_ROWS; i++) {
+        if (ui.entries[i].is_dir) {
+            used[i] = true;
+            s_eligible[s_eligible_count++] = (uint16_t)i;
+        }
+    }
+
+    size_t matched = 0;
+    char line[512];
+    bool first = true;
+    while (fgets(line, sizeof(line), fp)) {
+        if (first && (unsigned char)line[0] == 0xEF &&
+            (unsigned char)line[1] == 0xBB &&
+            (unsigned char)line[2] == 0xBF) {
+            memmove(line, line + 3, strlen(line + 3) + 1);
+        }
+        first = false;
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
+                           line[len - 1] == ' ' || line[len - 1] == '\t')) {
+            line[--len] = '\0';
+        }
+        int idx = playlist_match_entry(path, line, ui.entries,
+                                       ui.entry_count, used);
+        if (idx >= 0 && !used[idx] && s_eligible_count < MAX_ROWS) {
+            used[idx] = true;
+            s_eligible[s_eligible_count++] = (uint16_t)idx;
+            matched++;
+        }
+    }
+    fclose(fp);
+
+    if (matched == 0) {
+        heap_caps_free(used);
+        eligible_default(false);
+        return;
+    }
+
+    /* A generated list may be stale: append everything it did not mention. */
+    for (size_t i = 0; i < ui.entry_count && s_eligible_count < MAX_ROWS; i++) {
+        if (used[i] || ui.entries[i].is_dir) continue;
+        s_eligible[s_eligible_count++] = (uint16_t)i;
+    }
+    heap_caps_free(used);
+    ESP_LOGI(TAG, "playlist %s: %zu ordered, %zu total rows", playlist,
+             matched, s_eligible_count);
+}
+
+#define BROWSER_POS_MAX 16
+
+typedef struct {
+    char path[512];
+    int32_t scroll_y;
+} browser_pos_t;
+
+static browser_pos_t s_browser_pos[BROWSER_POS_MAX];
+static size_t s_browser_pos_count;
+static int32_t s_browser_restore_y = -1;
+
+static void browser_pos_save(const char *path, int32_t scroll_y)
+{
+    if (!path || !path[0]) return;
+    for (size_t i = 0; i < s_browser_pos_count; i++) {
+        if (strcmp(s_browser_pos[i].path, path) == 0) {
+            s_browser_pos[i].scroll_y = scroll_y;
+            return;
+        }
+    }
+    size_t slot = s_browser_pos_count;
+    if (slot >= BROWSER_POS_MAX) {
+        memmove(&s_browser_pos[0], &s_browser_pos[1],
+                (BROWSER_POS_MAX - 1) * sizeof(s_browser_pos[0]));
+        slot = BROWSER_POS_MAX - 1;
+    } else {
+        s_browser_pos_count++;
+    }
+    snprintf(s_browser_pos[slot].path, sizeof(s_browser_pos[slot].path),
+             "%s", path);
+    s_browser_pos[slot].scroll_y = scroll_y;
+}
+
+static int32_t browser_pos_get(const char *path)
+{
+    if (!path) return -1;
+    for (size_t i = 0; i < s_browser_pos_count; i++) {
+        if (strcmp(s_browser_pos[i].path, path) == 0) {
+            return s_browser_pos[i].scroll_y;
+        }
+    }
+    return -1;
+}
+
 static void build_rows(const char *path, bool show_back, bool show_all)
 {
-    esp_err_t err = pod_storage_list_dir(path, &ui.entries, &ui.entry_count, MAX_ROWS);
+    esp_err_t err = pod_storage_list_dir_order(path, &ui.entries,
+                                               &ui.entry_count, MAX_ROWS,
+                                               ui.file_sort);
     if (err != ESP_OK) {
         empty_state("Cannot open folder", "Check the SD card or filesystem.");
         return;
@@ -2752,12 +3784,7 @@ static void build_rows(const char *path, bool show_back, bool show_all)
         top = 142;
     }
 
-    s_eligible_count = 0;
-    for (size_t i = 0; i < ui.entry_count && s_eligible_count < MAX_ROWS; i++) {
-        if (ui.entries[i].is_dir || show_all || ui.entries[i].is_audio) {
-            s_eligible[s_eligible_count++] = (uint16_t)i;
-        }
-    }
+    eligible_playlist(path, show_all);
     ESP_LOGI(TAG, "list %s: %zu entries, %zu eligible (all=%d)", path,
              ui.entry_count, s_eligible_count, show_all);
     if (s_eligible_count == 0) {
@@ -2820,9 +3847,12 @@ static void build_rows(const char *path, bool show_back, bool show_all)
     }
 
     lv_obj_update_layout(list);
-    lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
+    int32_t restore_y = s_browser_restore_y;
+    s_browser_restore_y = -1;
+    if (restore_y < 0) restore_y = 0;
     lv_obj_add_event_cb(list, list_scroll_cb, LV_EVENT_SCROLL, NULL);
-    list_rebuild_window(0);
+    list_rebuild_window((size_t)restore_y / LIST_ROW_H);
+    lv_obj_scroll_to_y(list, restore_y, LV_ANIM_OFF);
 }
 
 static void browser_parent_cb(lv_event_t *event)
@@ -2855,6 +3885,8 @@ static void browser_parent_cb(lv_event_t *event)
     } else {
         *slash = '\0';
     }
+    s_browser_restore_y = browser_pos_get(path);
+    lv_obj_scroll_to_y(ui.page, 0, LV_ANIM_OFF);
     pod_ui_rebuild();
 }
 
@@ -2864,10 +3896,21 @@ static void browser_parent_cb(lv_event_t *event)
 
 static void library_source_cb(lv_event_t *event)
 {
+    if (lv_event_get_target(event) != lv_event_get_current_target(event)) {
+        return; /* ignore clicks on the row's delete button */
+    }
     const char *path = (const char *)lv_event_get_user_data(event);
     snprintf(ui.lib_cwd, sizeof(ui.lib_cwd), "%s", path);
     ui.lib_root = false;
     pod_ui_rebuild();
+}
+
+static void library_source_delete_cb(lv_event_t *event)
+{
+    size_t index = (size_t)(uintptr_t)lv_event_get_user_data(event) - 1;
+    if (library_sources_remove_at(index)) {
+        pod_ui_rebuild();
+    }
 }
 
 static void library_add_cb(lv_event_t *event)
@@ -3086,11 +4129,25 @@ static void build_library_sources(void)
                                   &lv_font_montserrat_28, C_ACCENT);
         lv_obj_set_pos(icon, 20, 30);
         lv_obj_t *name = mk_label(row, base_name(path), F_NOW_CN, C_TEXT);
+        lv_obj_set_width(name, 250);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
         lv_obj_set_pos(name, 78, 18);
         lv_obj_t *meta = mk_label(row, path, F_SMALL_CN, C_MUTED);
+        lv_obj_set_width(meta, 250);
+        lv_label_set_long_mode(meta, LV_LABEL_LONG_DOT);
         lv_obj_set_pos(meta, 78, 54);
         lv_obj_t *chev = mk_label(row, LV_SYMBOL_RIGHT, F_BODY, C_MUTED);
-        lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -18, 0);
+        lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -66, 0);
+
+        lv_obj_t *del = lv_button_create(row);
+        lv_obj_set_size(del, 44, 44);
+        lv_obj_align(del, LV_ALIGN_RIGHT_MID, -8, 0);
+        lv_obj_set_style_bg_opa(del, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(del, 0, 0);
+        lv_obj_add_event_cb(del, library_source_delete_cb, LV_EVENT_CLICKED,
+                            (void *)(uintptr_t)(i + 1));
+        lv_obj_t *di = mk_label(del, LV_SYMBOL_TRASH, F_SMALL, C_MUTED);
+        lv_obj_center(di);
     }
 
     int32_t add_y = 138 + (int32_t)s_lib_count * 108;
@@ -3219,24 +4276,37 @@ static void apply_cover_background(void)
 
 typedef struct {
     uint32_t time_ms;
+    uint32_t start; /* byte offset in the cleaned line text */
+    uint32_t len;
+} lyric_word_t;
+
+typedef struct {
+    uint32_t time_ms;
     char *text;
+    lyric_word_t *words; /* NULL for ordinary line-level LRC */
+    uint16_t word_count;
 } lyric_line_t;
 
 #define MAX_LYRIC_LINES 512
+#define MAX_LYRIC_WORDS 128
 
 static lyric_line_t *s_lyric_lines;
 static size_t s_lyric_count;
 static size_t s_lyric_cap;
 static bool s_lyric_timed;
 static size_t s_lyric_current = (size_t)-1;
+static size_t s_lyric_word_current = (size_t)-1;
 static bool s_lyric_animating;
 static size_t s_lyric_pending;
+static char *s_lyric_markup;
+static size_t s_lyric_markup_cap;
 
 static void lyrics_parsed_clear(void)
 {
     if (s_lyric_lines) {
         for (size_t i = 0; i < s_lyric_count; i++) {
             if (s_lyric_lines[i].text) heap_caps_free(s_lyric_lines[i].text);
+            if (s_lyric_lines[i].words) heap_caps_free(s_lyric_lines[i].words);
         }
         heap_caps_free(s_lyric_lines);
     }
@@ -3245,6 +4315,12 @@ static void lyrics_parsed_clear(void)
     s_lyric_cap = 0;
     s_lyric_timed = false;
     s_lyric_current = (size_t)-1;
+    s_lyric_word_current = (size_t)-1;
+    if (s_lyric_markup) {
+        heap_caps_free(s_lyric_markup);
+        s_lyric_markup = NULL;
+        s_lyric_markup_cap = 0;
+    }
 }
 
 static bool lyric_time_parse(const char *tag, size_t len, uint32_t *out_ms)
@@ -3270,11 +4346,106 @@ static bool lyric_time_parse(const char *tag, size_t len, uint32_t *out_ms)
     return true;
 }
 
-static void lyric_line_add(uint32_t time_ms, const char *text, size_t len)
+/* Enhanced LRC puts word times either in angle tags (<mm:ss.xx>) or, less
+ * commonly, in square tags inside the line.  Return the tag length and time
+ * only when the contents parse as a timestamp. */
+static bool lyric_inline_time_tag(const char *text, size_t len,
+                                  size_t *tag_len, uint32_t *out_ms)
 {
-    if (s_lyric_count >= MAX_LYRIC_LINES) return;
-    while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\t')) len--;
-    if (len == 0) return;
+    if (!text || len < 3 || !tag_len || !out_ms) return false;
+    char close = 0;
+    if (text[0] == '<') {
+        close = '>';
+    } else if (text[0] == '[') {
+        close = ']';
+    } else {
+        return false;
+    }
+
+    size_t limit = len < 32 ? len : 32;
+    for (size_t i = 1; i < limit; i++) {
+        if (text[i] != close) continue;
+        if (i > 1 && lyric_time_parse(text + 1, i - 1, out_ms)) {
+            *tag_len = i + 1;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* Add one display line.  Returns true when the line contained word-level
+ * timestamps, so the caller can mark the lyrics as time-synced even if the
+ * physical line had no leading [mm:ss] tag. */
+static bool lyric_line_add(uint32_t time_ms, int32_t offset_ms,
+                           const char *text, size_t len)
+{
+    if (s_lyric_count >= MAX_LYRIC_LINES || !text || len == 0) return false;
+
+    char *clean = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
+    lyric_word_t *words = heap_caps_malloc(MAX_LYRIC_WORDS * sizeof(*words),
+                                           MALLOC_CAP_SPIRAM);
+    if (!clean || !words) {
+        if (clean) heap_caps_free(clean);
+        if (words) heap_caps_free(words);
+        return false;
+    }
+
+    size_t i = 0;
+    size_t o = 0;
+    size_t word_start = 0;
+    size_t word_count = 0;
+    uint32_t word_time = time_ms;
+    bool saw_word_tag = false;
+
+    while (i < len) {
+        size_t tag_len = 0;
+        uint32_t tag_ms = 0;
+        if (word_count < MAX_LYRIC_WORDS &&
+            lyric_inline_time_tag(text + i, len - i, &tag_len, &tag_ms)) {
+            if (o > word_start && word_count < MAX_LYRIC_WORDS) {
+                words[word_count].time_ms = word_time;
+                words[word_count].start = (uint32_t)word_start;
+                words[word_count].len = (uint32_t)(o - word_start);
+                word_count++;
+            }
+            int64_t adjusted = (int64_t)tag_ms + offset_ms;
+            word_time = adjusted > 0 ? (uint32_t)adjusted : 0;
+            word_start = o;
+            saw_word_tag = true;
+            i += tag_len;
+            continue;
+        }
+        clean[o++] = text[i++];
+    }
+    if (o > word_start && word_count < MAX_LYRIC_WORDS) {
+        words[word_count].time_ms = word_time;
+        words[word_count].start = (uint32_t)word_start;
+        words[word_count].len = (uint32_t)(o - word_start);
+        word_count++;
+    }
+    clean[o] = '\0';
+
+    while (o > 0 && (clean[o - 1] == ' ' || clean[o - 1] == '\t')) {
+        clean[--o] = '\0';
+    }
+    if (o == 0) {
+        heap_caps_free(clean);
+        heap_caps_free(words);
+        return false;
+    }
+
+    /* Drop word ranges that became empty after the trailing-space trim. */
+    size_t kept = 0;
+    for (size_t w = 0; w < word_count; w++) {
+        if (words[w].start >= o) continue;
+        if (words[w].start + words[w].len > o) {
+            words[w].len = (uint32_t)(o - words[w].start);
+        }
+        if (words[w].len == 0) continue;
+        words[kept++] = words[w];
+    }
+    word_count = kept;
 
     if (s_lyric_count >= s_lyric_cap) {
         size_t cap = s_lyric_cap ? s_lyric_cap * 2 : 32;
@@ -3282,17 +4453,31 @@ static void lyric_line_add(uint32_t time_ms, const char *text, size_t len)
         lyric_line_t *p = heap_caps_realloc(s_lyric_lines,
                                             cap * sizeof(*p),
                                             MALLOC_CAP_SPIRAM);
-        if (!p) return;
+        if (!p) {
+            heap_caps_free(clean);
+            heap_caps_free(words);
+            return false;
+        }
         s_lyric_lines = p;
         s_lyric_cap = cap;
     }
-    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
-    if (!copy) return;
-    memcpy(copy, text, len);
-    copy[len] = '\0';
-    s_lyric_lines[s_lyric_count].time_ms = time_ms;
-    s_lyric_lines[s_lyric_count].text = copy;
+
+    lyric_line_t *line = &s_lyric_lines[s_lyric_count];
+    line->time_ms = time_ms;
+    line->text = clean;
+    line->words = NULL;
+    line->word_count = 0;
+    if (saw_word_tag && word_count > 0) {
+        lyric_word_t *p = heap_caps_realloc(words,
+                                            word_count * sizeof(*words),
+                                            MALLOC_CAP_SPIRAM);
+        line->words = p ? p : words;
+        line->word_count = (uint16_t)word_count;
+    } else {
+        heap_caps_free(words);
+    }
     s_lyric_count++;
+    return saw_word_tag && word_count > 0;
 }
 
 static int lyric_time_cmp(const void *a, const void *b)
@@ -3346,17 +4531,20 @@ static void lyrics_parse(void)
         }
 
         if (q < line_end) {
+            bool has_words = false;
             if (line_timed) {
                 any_time = true;
                 for (size_t i = 0; i < time_count; i++) {
                     int64_t adjusted = (int64_t)times[i] + offset_ms;
                     if (adjusted < 0) adjusted = 0;
-                    lyric_line_add((uint32_t)adjusted, q,
-                                   (size_t)(line_end - q));
+                    has_words |= lyric_line_add((uint32_t)adjusted, offset_ms, q,
+                                                (size_t)(line_end - q));
                 }
             } else {
-                lyric_line_add(0, q, (size_t)(line_end - q));
+                has_words = lyric_line_add(0, offset_ms, q,
+                                           (size_t)(line_end - q));
             }
+            if (has_words) any_time = true;
         }
 
         p = line_end;
@@ -3368,9 +4556,15 @@ static void lyrics_parse(void)
         qsort(s_lyric_lines, s_lyric_count, sizeof(*s_lyric_lines),
               lyric_time_cmp);
     }
+    size_t word_lines = 0;
+    for (size_t i = 0; i < s_lyric_count; i++) {
+        if (s_lyric_lines[i].words && s_lyric_lines[i].word_count) word_lines++;
+    }
     s_lyric_current = (size_t)-1;
-    ESP_LOGI(TAG, "lyrics parsed: %u lines, timed=%d",
-             (unsigned)s_lyric_count, (int)s_lyric_timed);
+    s_lyric_word_current = (size_t)-1;
+    ESP_LOGI(TAG, "lyrics parsed: %u lines, timed=%d, word-lines=%u",
+             (unsigned)s_lyric_count, (int)s_lyric_timed,
+             (unsigned)word_lines);
 }
 
 static size_t lyric_index_at(int64_t pos_ms)
@@ -3414,7 +4608,16 @@ static char *lyrics_display_copy(const char *src, size_t len)
             while (text < line_end && (*text == ' ' || *text == '\t')) text++;
         }
         if (text < line_end) {
-            while (text < line_end) out[o++] = *text++;
+            while (text < line_end) {
+                size_t tag_len = 0;
+                uint32_t tag_ms = 0;
+                if (lyric_inline_time_tag(text, (size_t)(line_end - text),
+                                          &tag_len, &tag_ms)) {
+                    text += tag_len;
+                    continue;
+                }
+                out[o++] = *text++;
+            }
             out[o++] = '\n';
         }
 
@@ -3449,27 +4652,131 @@ static void lyrics_toggle_cb(lv_event_t *event)
     (void)event;
     if (!ui.has_lyrics) return;
     ui.lyrics_page = !ui.lyrics_page;
+    if (!ui.lyrics_page) s_resume_lyrics = false;
     pod_ui_rebuild();
 }
 
-#define LYRICS_CONTENT_Y (-44)
+#define LYRICS_ANCHOR_Y 100
 #define LYRICS_LINE_STEP 36
+
+static void lyrics_clear_labels(void)
+{
+    for (int i = 0; i < 9; i++) {
+        lv_obj_t *label = ui.np_lyrics_lines[i];
+        if (!label) continue;
+        lv_label_set_recolor(label, false);
+        lv_label_set_text(label, "");
+    }
+}
+
+static void lyrics_reset_progress(void)
+{
+    s_lyric_current = (size_t)-1;
+    s_lyric_word_current = (size_t)-1;
+}
+
+static char *lyric_markup_reserve(size_t need)
+{
+    if (need <= s_lyric_markup_cap) return s_lyric_markup;
+    char *p = heap_caps_realloc(s_lyric_markup, need, MALLOC_CAP_SPIRAM);
+    if (!p) return NULL;
+    s_lyric_markup = p;
+    s_lyric_markup_cap = need;
+    return p;
+}
+
+/* Repaint only the current line with word-level color spans.  LVGL's label
+ * recolor syntax is "#RRGGBB word#"; the line base color is overridden by
+ * these spans, so every word must be wrapped. */
+static void lyrics_update_word_highlight(size_t idx)
+{
+    if (!ui.np_lyrics_text || idx >= s_lyric_count) return;
+    lyric_line_t *line = &s_lyric_lines[idx];
+    if (!line->words || line->word_count == 0 || !line->text) return;
+
+    /* A literal '#' would be interpreted as a recolor command.  Such lyrics
+     * are rare; keep the line readable by leaving word highlighting off. */
+    if (strchr(line->text, '#')) {
+        s_lyric_word_current = (size_t)-1;
+        return;
+    }
+
+    int64_t pos = pod_audio_position_ms();
+    size_t active = 0;
+    for (size_t i = 0; i < line->word_count; i++) {
+        if (line->words[i].time_ms <= (uint32_t)pos) {
+            active = i;
+        } else {
+            break;
+        }
+    }
+    if (active == s_lyric_word_current) return;
+
+    size_t need = strlen(line->text) + (size_t)line->word_count * 12 + 1;
+    char *buf = lyric_markup_reserve(need);
+    if (!buf) return;
+    s_lyric_word_current = active;
+
+    size_t o = 0;
+    for (size_t i = 0; i < line->word_count; i++) {
+        uint32_t color = (i < active) ? C_TEXT
+                         : (i == active) ? C_ACCENT
+                                         : C_MUTED;
+        int n = snprintf(buf + o, need - o, "#%06" PRIX32 " ", color);
+        if (n <= 0 || (size_t)n >= need - o) break;
+        o += (size_t)n;
+        size_t len = line->words[i].len;
+        if (o + len + 1 >= need) break;
+        memcpy(buf + o, line->text + line->words[i].start, len);
+        o += len;
+        buf[o++] = '#';
+    }
+    buf[o] = '\0';
+
+    lv_label_set_recolor(ui.np_lyrics_text, true);
+    lv_label_set_text(ui.np_lyrics_text, buf);
+}
 
 static void lyrics_fill_lines(size_t idx)
 {
     if (!s_lyric_timed || !s_lyric_count) return;
+    bool current_has_words = false;
     for (int slot = 0; slot < 9; slot++) {
         lv_obj_t *label = ui.np_lyrics_lines[slot];
         if (!label) continue;
         int delta = slot - 4;
         ssize_t line = (ssize_t)idx + delta;
+        uint32_t color = (slot == 4) ? C_TEXT : C_MUTED;
+        lv_label_set_recolor(label, false);
         if (line >= 0 && (size_t)line < s_lyric_count) {
-            lv_label_set_text(label, s_lyric_lines[line].text);
+            lyric_line_t *entry = &s_lyric_lines[line];
+            lv_label_set_text(label, entry->text);
+            if (slot == 4) {
+                current_has_words = entry->words && entry->word_count > 0 &&
+                                    !strchr(entry->text, '#');
+            }
         } else {
             lv_label_set_text(label, "");
         }
-        uint32_t color = (slot == 4) ? C_TEXT : C_MUTED;
         set_label_font(label, F_NOW_CN, color);
+    }
+
+    s_lyric_word_current = (size_t)-1;
+    if (current_has_words) {
+        lv_label_set_recolor(ui.np_lyrics_lines[4], true);
+        lyrics_update_word_highlight(idx);
+    }
+
+    if (!ui.np_lyrics_content) return;
+
+    /* Labels use natural height: a lyric longer than the 400 px line wraps to
+     * another row instead of being shortened with an ellipsis.  Flex arranges
+     * the nine slots, then the content is shifted so the current lyric's first
+     * row stays at the same anchor. */
+    lv_obj_update_layout(ui.np_lyrics_content);
+    if (ui.np_lyrics_lines[4]) {
+        lv_obj_set_y(ui.np_lyrics_content,
+                     LYRICS_ANCHOR_Y - lv_obj_get_y(ui.np_lyrics_lines[4]));
     }
 }
 
@@ -3479,22 +4786,32 @@ static void lyrics_anim_ready(lv_anim_t *anim)
     s_lyric_animating = false;
     s_lyric_current = s_lyric_pending;
     lyrics_fill_lines(s_lyric_current);
-    if (ui.np_lyrics_content) {
-        lv_obj_set_y(ui.np_lyrics_content, LYRICS_CONTENT_Y);
-    }
 }
 
 static void lyrics_anim_start(bool forward)
 {
     if (!ui.np_lyrics_content) return;
+
+    /* The distance is variable now: the next/previous lyric may have wrapped
+     * to two or more rows.  Read the actual flex positions before the content
+     * is rebuilt. */
+    int32_t step = LYRICS_LINE_STEP;
+    lv_obj_t *current = ui.np_lyrics_lines[4];
+    lv_obj_t *adjacent = ui.np_lyrics_lines[forward ? 5 : 3];
+    if (current && adjacent) {
+        int32_t delta = forward
+                            ? lv_obj_get_y(adjacent) - lv_obj_get_y(current)
+                            : lv_obj_get_y(current) - lv_obj_get_y(adjacent);
+        if (delta > 0) step = delta;
+    }
+
     s_lyric_animating = true;
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, ui.np_lyrics_content);
     lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
-    lv_anim_set_values(&a, LYRICS_CONTENT_Y,
-                       forward ? LYRICS_CONTENT_Y - LYRICS_LINE_STEP
-                               : LYRICS_CONTENT_Y + LYRICS_LINE_STEP);
+    int32_t y = lv_obj_get_y(ui.np_lyrics_content);
+    lv_anim_set_values(&a, y, forward ? y - step : y + step);
     lv_anim_set_time(&a, 300);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
     lv_anim_set_ready_cb(&a, lyrics_anim_ready);
@@ -3530,11 +4847,9 @@ static void build_lyrics_panel(void)
     lv_obj_set_style_pad_all(ui.np_lyrics_panel, 0, 0);
 
     ui.np_lyrics_content = lv_obj_create(ui.np_lyrics_panel);
-    lv_obj_set_size(ui.np_lyrics_content, 428,
-                    s_lyric_timed ? 9 * LYRICS_LINE_STEP
-                                  : LV_SIZE_CONTENT);
-    lv_obj_set_pos(ui.np_lyrics_content, 0,
-                   s_lyric_timed ? LYRICS_CONTENT_Y : 0);
+    lv_obj_set_width(ui.np_lyrics_content, 428);
+    lv_obj_set_height(ui.np_lyrics_content, LV_SIZE_CONTENT);
+    lv_obj_set_pos(ui.np_lyrics_content, 0, 0);
     lv_obj_set_style_bg_opa(ui.np_lyrics_content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(ui.np_lyrics_content, 0, 0);
     lv_obj_set_style_radius(ui.np_lyrics_content, 0, 0);
@@ -3542,18 +4857,21 @@ static void build_lyrics_panel(void)
     no_scroll(ui.np_lyrics_content);
 
     if (s_lyric_timed) {
+        lv_obj_set_flex_flow(ui.np_lyrics_content, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(ui.np_lyrics_content, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(ui.np_lyrics_content, 6, 0);
+
         for (int i = 0; i < 9; i++) {
             ui.np_lyrics_lines[i] =
                 mk_label(ui.np_lyrics_content, "", F_NOW_CN,
                          i == 4 ? C_TEXT : C_MUTED);
             lv_obj_set_width(ui.np_lyrics_lines[i], 400);
-            lv_obj_set_height(ui.np_lyrics_lines[i], 30);
+            lv_obj_set_height(ui.np_lyrics_lines[i], LV_SIZE_CONTENT);
             lv_label_set_long_mode(ui.np_lyrics_lines[i],
-                                   LV_LABEL_LONG_DOT);
+                                   LV_LABEL_LONG_WRAP);
             lv_obj_set_style_text_align(ui.np_lyrics_lines[i],
                                         LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_align(ui.np_lyrics_lines[i], LV_ALIGN_TOP_MID, 0,
-                         i * LYRICS_LINE_STEP);
         }
         ui.np_lyrics_text = ui.np_lyrics_lines[4];
         no_scroll(ui.np_lyrics_panel);
@@ -3583,7 +4901,10 @@ static void lyrics_sync_update(void)
 
     int64_t pos = pod_audio_position_ms();
     size_t idx = lyric_index_at(pos);
-    if (idx == s_lyric_current) return;
+    if (idx == s_lyric_current) {
+        lyrics_update_word_highlight(idx);
+        return;
+    }
 
     if (s_lyric_current != (size_t)-1 && ui.np_lyrics_content &&
         (idx + 1 == s_lyric_current || idx == s_lyric_current + 1)) {
@@ -4908,6 +6229,13 @@ static void song_stats_cb(lv_event_t *event)
     ui.song_stats_enabled = lv_obj_has_state(sw, LV_STATE_CHECKED);
 }
 
+static void file_sort_cb(lv_event_t *event)
+{
+    lv_obj_t *sw = lv_event_get_target(event);
+    ui.file_sort = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    pod_ui_rebuild();
+}
+
 static lv_obj_t *format_status;
 static bool format_armed;
 static lv_obj_t *save_status;
@@ -5324,6 +6652,111 @@ static void build_settings_touch(void)
     lv_obj_set_pos(hint, 16, 332);
 }
 
+static lv_obj_t *dac2_gain_value;
+static lv_obj_t *dac2_cutoff_value;
+
+static void settings_dac2_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 3;
+    pod_ui_rebuild();
+}
+
+static void settings_dac2_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 0;
+    pod_ui_rebuild();
+}
+
+static void dac2_enable_cb(lv_event_t *event)
+{
+    lv_obj_t *sw = lv_event_get_target(event);
+    ui.dac2_enabled = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    pod_dac2_set_enabled(ui.dac2_enabled);
+}
+
+static void dac2_filter_cb(lv_event_t *event)
+{
+    lv_obj_t *sw = lv_event_get_target(event);
+    ui.bass_filter = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    pod_dac2_set_filter(ui.bass_filter);
+}
+
+static void dac2_cutoff_cb(lv_event_t *event)
+{
+    lv_obj_t *slider = lv_event_get_target(event);
+    ui.bass_cutoff_hz = lv_slider_get_value(slider);
+    pod_dac2_set_cutoff_hz((uint16_t)ui.bass_cutoff_hz);
+    if (dac2_cutoff_value) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%d Hz", ui.bass_cutoff_hz);
+        lv_label_set_text(dac2_cutoff_value, buf);
+    }
+}
+
+static void dac2_gain_cb(lv_event_t *event)
+{
+    lv_obj_t *slider = lv_event_get_target(event);
+    ui.bass_gain_db = lv_slider_get_value(slider);
+    pod_dac2_set_gain_db(ui.bass_gain_db);
+    if (dac2_gain_value) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%+d dB", ui.bass_gain_db);
+        lv_label_set_text(dac2_gain_value, buf);
+    }
+}
+
+static void build_settings_dac2(void)
+{
+    page_begin("DAC2 BASS");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_dac2_back_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    lv_obj_t *enable = settings_switch("DAC2 bass output", 44,
+                                       ui.dac2_enabled);
+    lv_obj_add_event_cb(enable, dac2_enable_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *filter = settings_switch("Low-pass IIR", 104,
+                                       ui.bass_filter);
+    lv_obj_add_event_cb(filter, dac2_filter_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *cut_slider = settings_slider("LOW-PASS CUTOFF", 168, 50, 500,
+                                           ui.bass_cutoff_hz,
+                                           dac2_cutoff_cb);
+    lv_obj_t *cut_card = lv_obj_get_parent(cut_slider);
+    dac2_cutoff_value = mk_label(cut_card, "", F_SMALL, C_ACCENT);
+    lv_obj_align(dac2_cutoff_value, LV_ALIGN_TOP_RIGHT, -16, 8);
+    char cutoff_buf[24];
+    snprintf(cutoff_buf, sizeof(cutoff_buf), "%d Hz", ui.bass_cutoff_hz);
+    lv_label_set_text(dac2_cutoff_value, cutoff_buf);
+
+    lv_obj_t *gain_slider = settings_slider("BASS GAIN", 272, -24, 24,
+                                            ui.bass_gain_db, dac2_gain_cb);
+    lv_obj_t *gain_card = lv_obj_get_parent(gain_slider);
+    dac2_gain_value = mk_label(gain_card, "", F_SMALL, C_ACCENT);
+    lv_obj_align(dac2_gain_value, LV_ALIGN_TOP_RIGHT, -16, 8);
+    char gain_buf[24];
+    snprintf(gain_buf, sizeof(gain_buf), "%+d dB", ui.bass_gain_db);
+    lv_label_set_text(dac2_gain_value, gain_buf);
+
+    lv_obj_t *hint = mk_label(ui.page,
+                              "DAC2: DIN 42, BCK 44, LRCK 43 (left channel).\n"
+                              "LPF 50-500 Hz. Stereo PCM is averaged to mono, "
+                              "scaled to 16-bit, filtered and gain-adjusted "
+                              "on core 1.",
+                              F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 382);
+}
+
 static void build_settings_main(void)
 {
     page_begin("SETTINGS");
@@ -5339,22 +6772,29 @@ static void build_settings_main(void)
                                            ui.song_stats_enabled);
     lv_obj_add_event_cb(song_stats, song_stats_cb, LV_EVENT_VALUE_CHANGED,
                         NULL);
+    lv_obj_t *file_sort = settings_switch("Sort files A-Z", 468,
+                                          ui.file_sort);
+    lv_obj_add_event_cb(file_sort, file_sort_cb, LV_EVENT_VALUE_CHANGED,
+                        NULL);
 
+    (void)settings_action("DAC2 bass",
+                          "Mono bass shaker / LPF / gain",
+                          532, "OPEN", settings_dac2_open_cb);
     (void)settings_action("Touch calibration",
                           "Compensate raw CST820 coordinates",
-                          468, "OPEN", settings_touch_open_cb);
+                          618, "OPEN", settings_touch_open_cb);
     (void)settings_action("Storage usage",
                           "SRAM / PSRAM / TF / LittleFS / NVS / .cache",
-                          554, "OPEN", settings_storage_open_cb);
+                          704, "OPEN", settings_storage_open_cb);
     format_status = settings_action("Internal storage", "Erase LittleFS user data",
-                                    640, "FORMAT", format_fs_cb);
+                                    790, "FORMAT", format_fs_cb);
     save_status = settings_action("Playback data",
                                   "Save play count, song stats and last track now",
-                                  726, "SAVE", save_data_cb);
+                                  876, "SAVE", save_data_cb);
 
     lv_obj_t *about = lv_obj_create(ui.page);
     lv_obj_set_size(about, 412, 80);
-    lv_obj_set_pos(about, 16, 812);
+    lv_obj_set_pos(about, 16, 962);
     card_style(about, C_SURFACE, 14);
     lv_obj_t *t = mk_label(about, "POD NANO", F_BODY_CN, C_TEXT);
     lv_obj_set_pos(t, 16, 14);
@@ -5369,6 +6809,7 @@ static void build_settings(void)
 {
     if (ui.settings_page == 1) build_settings_storage();
     else if (ui.settings_page == 2) build_settings_touch();
+    else if (ui.settings_page == 3) build_settings_dac2();
     else build_settings_main();
 }
 
@@ -5441,7 +6882,10 @@ void pod_ui_rebuild(void)
     if (ui.tab != 2) ui.library_add_mode = false;
     if (ui.tab != 1) ui.lib_favorites = false;
     if (ui.tab != 3) ui.listening_page = 0;
-    if (ui.tab != 0) ui.lyrics_page = false;
+    if (ui.tab != 0) {
+        ui.lyrics_page = false;
+        s_resume_lyrics = false;
+    }
     if (ui.tab != 4 && s_cal_overlay) touch_cal_close(false);
     static int rendered_tab = -1;
     if (rendered_tab == 4 && ui.tab != 4) settings_save();
@@ -5494,12 +6938,19 @@ static void ui_timer_cb(lv_timer_t *timer)
     if (pod_audio_take_eos()) {
         size_t next_idx;
         if (next_queue_index(&next_idx, true)) {
+            size_t previous_idx = ui.queue_index;
             play_queue_index(next_idx);
-            pod_ui_rebuild();
+            /* Repeat-one (and a one-track repeat-all queue) restarts the same
+             * page with the same cover and lyrics; do not rebuild it. */
+            if (next_idx != previous_idx) pod_ui_rebuild();
         }
     }
 
     int64_t now = esp_timer_get_time();
+    if (s_batt_ready && !ui.screen_off && now >= s_batt_next_us) {
+        s_batt_next_us = now + 2000000;
+        batt_update(false);
+    }
     if (!ui.screen_off && ui.auto_off_sec > 0 &&
         now - ui.last_activity_us > (int64_t)ui.auto_off_sec * 1000000) {
         screen_power(false);
@@ -5913,6 +7364,11 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     ui.autosave_min = 0;
     ui.gapless = true;
     ui.song_stats_enabled = true;
+    ui.file_sort = false;
+    ui.dac2_enabled = false;
+    ui.bass_filter = true;
+    ui.bass_cutoff_hz = 100;
+    ui.bass_gain_db = 0;
     ui.screen_off = false;
     ui.cover_only = false;
     ui.settings_page = 0;
@@ -5920,6 +7376,10 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     ui.cover_bg2 = 0x151318;
     ui.last_activity_us = esp_timer_get_time();
     settings_load();
+    pod_dac2_set_enabled(ui.dac2_enabled);
+    pod_dac2_set_filter(ui.bass_filter);
+    pod_dac2_set_cutoff_hz((uint16_t)ui.bass_cutoff_hz);
+    pod_dac2_set_gain_db(ui.bass_gain_db);
     playback_load();
     ui.last_autosave_us = esp_timer_get_time();
     if (ui.panel) {
@@ -5942,6 +7402,8 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     s_meta_lock = xSemaphoreCreateMutex();
     s_song_stats_lock = xSemaphoreCreateMutex();
     s_playback_lock = xSemaphoreCreateMutex();
+    image_worker_start();
+    cover_cache_worker_start();
     song_stats_load();
     song_map_load();
     if (s_song_stats_lock &&
@@ -5966,7 +7428,9 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, 0);
     no_scroll(ui.screen);
 
+    batt_init();
     build_chrome();
+    batt_update(true);
 
     ui.page = lv_obj_create(ui.screen);
     lv_obj_set_size(ui.page, UI_W, ui.page_h);

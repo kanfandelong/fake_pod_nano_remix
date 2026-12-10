@@ -47,14 +47,21 @@ FACE_HDR = struct.Struct("<IHHHHHHhhIIIII")
 RANGE = struct.Struct("<III")
 GLYPH = struct.Struct("<IHBBbbH")
 
-# Code point blocks that are useful for music metadata and Chinese file names.
+# Code point blocks that are useful for music metadata and Chinese/Japanese
+# file names.  Japanese kanji mostly live in the shared CJK Unified block;
+# kana and the compatibility ideographs used in names are added explicitly.
 CODEPOINT_BLOCKS = (
     (0x0020, 0x007E),  # ASCII
     (0x00A0, 0x00FF),  # Latin-1 supplement
     (0x2000, 0x206F),  # general punctuation
     (0x3000, 0x303F),  # CJK punctuation
+    (0x3040, 0x309F),  # Hiragana
+    (0x30A0, 0x30FF),  # Katakana
+    (0x31F0, 0x31FF),  # Katakana Phonetic Extensions
+    (0x3400, 0x4DBF),  # CJK Extension A (rare kanji / names)
     (0x4E00, 0x9FFF),  # CJK Unified Ideographs
-    (0xFF00, 0xFFEF),  # fullwidth forms
+    (0xF900, 0xFAFF),  # CJK Compatibility Ideographs
+    (0xFF00, 0xFFEF),  # fullwidth forms + halfwidth katakana
 )
 
 # The OTF's hhea metrics are far too tall for a dense 460 px UI.  These are the

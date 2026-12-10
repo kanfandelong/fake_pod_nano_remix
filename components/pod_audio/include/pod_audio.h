@@ -26,6 +26,17 @@ typedef enum {
 
 esp_err_t pod_audio_init(void);
 
+/* Optional PCM tap.  Runs in the decoder task; the callback must only copy
+ * data and return quickly.  samples are int32 left-aligned (same format as
+ * espaudiocore_pcm_t). */
+typedef void (*pod_audio_pcm_cb_t)(void *user, const int32_t *samples,
+                                   size_t frames, uint8_t channels,
+                                   uint8_t bits, uint32_t rate);
+void pod_audio_set_pcm_cb(pod_audio_pcm_cb_t cb, void *user);
+/* Disable the decoder metadata tap for same-track replay, where the UI
+ * already owns the cover/lyrics and must not copy them again. */
+void pod_audio_set_meta_capture(bool enabled);
+
 esp_err_t pod_audio_play(const char *path);
 esp_err_t pod_audio_pause(void);
 esp_err_t pod_audio_resume(void);
@@ -58,8 +69,15 @@ typedef struct {
     int pic_type;
 } pod_audio_metadata_t;
 
+/* The decoder reports metadata synchronously while begin() opens the file.
+ * Take it after pod_audio_play() returns; ownership (cover/lyrics) moves to
+ * the caller.  Release it with pod_audio_play_meta_clear(). */
+bool pod_audio_take_play_meta(pod_audio_metadata_t *out);
+void pod_audio_play_meta_clear(pod_audio_metadata_t *meta);
+
 /* Parse metadata with the decoder's own on_meta interface, without playback.
- * Cover bytes are copied to PSRAM and stay valid until probe_clear()/next probe. */
+ * Cover bytes are copied to PSRAM and stay valid until probe_clear()/next probe.
+ * Kept for diagnostics/future use; the UI path now uses playback metadata. */
 esp_err_t pod_audio_probe(const char *path);
 const pod_audio_metadata_t *pod_audio_probe_meta(void);
 void pod_audio_probe_clear(void);

@@ -30,38 +30,40 @@ static const char *TAG = "pod_audio";
 static i2s_chan_handle_t s_tx;
 static volatile pod_audio_state_t s_state;
 static volatile bool s_eos_pending;
+static pod_audio_pcm_cb_t s_pcm_cb;
+static void *s_pcm_user;
 static pod_audio_metadata_t s_probe_meta;
+static pod_audio_metadata_t s_play_meta;
+static volatile bool s_play_meta_ready;
+static bool s_meta_capture = true;
 static char s_path[512];
 static char s_error[96];
 static SemaphoreHandle_t s_lock;
 
-static void probe_meta_cb(void *user, const espaudiocore_meta_t *meta)
+static void meta_collect(pod_audio_metadata_t *dst,
+                         const espaudiocore_meta_t *meta)
 {
-    (void)user;
-    if (!meta || !meta->type || !meta->data) return;
+    if (!dst || !meta || !meta->type || !meta->data) return;
 
     if (!meta->is_binary) {
         if (strcasecmp(meta->type, "title") == 0) {
-            snprintf(s_probe_meta.title, sizeof(s_probe_meta.title), "%s",
-                     meta->data);
+            snprintf(dst->title, sizeof(dst->title), "%s", meta->data);
         } else if (strcasecmp(meta->type, "artist") == 0) {
-            snprintf(s_probe_meta.artist, sizeof(s_probe_meta.artist), "%s",
-                     meta->data);
+            snprintf(dst->artist, sizeof(dst->artist), "%s", meta->data);
         } else if (strcasecmp(meta->type, "album") == 0) {
-            snprintf(s_probe_meta.album, sizeof(s_probe_meta.album), "%s",
-                     meta->data);
+            snprintf(dst->album, sizeof(dst->album), "%s", meta->data);
         } else if ((strcasecmp(meta->type, "lyrics") == 0 ||
                     strcasecmp(meta->type, "unsyncedlyrics") == 0 ||
                     strcasecmp(meta->type, "unsynced lyrics") == 0 ||
                     strcasecmp(meta->type, "USLT") == 0 ||
                     strcasecmp(meta->type, "SYLT") == 0) &&
-                   meta->len > 0 && !s_probe_meta.lyrics) {
+                   meta->len > 0 && !dst->lyrics) {
             char *lyrics = heap_caps_malloc(meta->len + 1, MALLOC_CAP_SPIRAM);
             if (lyrics) {
                 memcpy(lyrics, meta->data, meta->len);
                 lyrics[meta->len] = '\0';
-                s_probe_meta.lyrics = lyrics;
-                s_probe_meta.lyrics_len = meta->len;
+                dst->lyrics = lyrics;
+                dst->lyrics_len = meta->len;
             }
         }
         return;
@@ -69,32 +71,75 @@ static void probe_meta_cb(void *user, const espaudiocore_meta_t *meta)
 
     bool is_cover = strcasecmp(meta->type, "APIC") == 0 ||
                     strcasecmp(meta->type, "PICTURE") == 0;
-    if (!is_cover || meta->len == 0) return;
-    if (meta->mime && !strstr(meta->mime, "jpeg") &&
-        !strstr(meta->mime, "jpg")) {
-        return; /* the UI cover decoder is TJPGD/JPEG only */
+    if (!is_cover || meta->len < 3) return;
+
+    /* Trust the image signature, not the tag's MIME string: some taggers
+     * write "image/jpg", omit the MIME, or put a PNG in an APIC frame.  The
+     * UI decoder handles JPEG (baseline/progressive) and PNG. */
+    const uint8_t *raw = (const uint8_t *)meta->data;
+    static const uint8_t png_sig[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    bool jpeg = raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
+    bool png = meta->len >= sizeof(png_sig) &&
+               memcmp(raw, png_sig, sizeof(png_sig)) == 0;
+    if (!jpeg && !png) {
+        ESP_LOGW(TAG, "cover ignored: mime=%s first=%02x %02x %02x",
+                 meta->mime ? meta->mime : "?", raw[0], raw[1], raw[2]);
+        return;
     }
 
     uint8_t *buf = heap_caps_malloc(meta->len, MALLOC_CAP_SPIRAM);
     if (!buf) return;
     memcpy(buf, meta->data, meta->len);
-    if (s_probe_meta.cover) heap_caps_free(s_probe_meta.cover);
-    s_probe_meta.cover = buf;
-    s_probe_meta.cover_len = meta->len;
-    snprintf(s_probe_meta.mime, sizeof(s_probe_meta.mime), "%s",
-             meta->mime ? meta->mime : "image/jpeg");
-    s_probe_meta.pic_type = meta->pic_type;
+    if (dst->cover) heap_caps_free(dst->cover);
+    dst->cover = buf;
+    dst->cover_len = meta->len;
+    snprintf(dst->mime, sizeof(dst->mime), "%s",
+             jpeg ? "image/jpeg" : "image/png");
+    dst->pic_type = meta->pic_type;
+}
+
+static void probe_meta_cb(void *user, const espaudiocore_meta_t *meta)
+{
+    (void)user;
+    meta_collect(&s_probe_meta, meta);
+}
+
+static void play_meta_cb(void *user, const espaudiocore_meta_t *meta)
+{
+    (void)user;
+    meta_collect(&s_play_meta, meta);
+}
+
+static void audio_meta_clear(pod_audio_metadata_t *m)
+{
+    if (!m) return;
+    if (m->cover) heap_caps_free(m->cover);
+    if (m->lyrics) heap_caps_free(m->lyrics);
+    memset(m, 0, sizeof(*m));
 }
 
 static void probe_meta_clear_unlocked(void)
 {
-    if (s_probe_meta.cover) {
-        heap_caps_free(s_probe_meta.cover);
-    }
-    if (s_probe_meta.lyrics) {
-        heap_caps_free(s_probe_meta.lyrics);
-    }
-    memset(&s_probe_meta, 0, sizeof(s_probe_meta));
+    audio_meta_clear(&s_probe_meta);
+}
+
+static void pcm_bridge(void *user, const espaudiocore_pcm_t *pcm)
+{
+    (void)user;
+    if (!s_pcm_cb || !pcm || !pcm->samples || pcm->frames == 0) return;
+    s_pcm_cb(s_pcm_user, pcm->samples, pcm->frames, pcm->channels,
+             pcm->bits, pcm->rate);
+}
+
+void pod_audio_set_pcm_cb(pod_audio_pcm_cb_t cb, void *user)
+{
+    s_pcm_cb = cb;
+    s_pcm_user = user;
+}
+
+void pod_audio_set_meta_capture(bool enabled)
+{
+    s_meta_capture = enabled;
 }
 
 static void audio_event_cb(void *user, espaudiocore_event_t ev, const char *msg)
@@ -206,6 +251,8 @@ esp_err_t pod_audio_play(const char *path)
 
     snprintf(s_path, sizeof(s_path), "%s", path);
     s_error[0] = '\0';
+    audio_meta_clear(&s_play_meta);
+    s_play_meta_ready = false;
 
     i2s_chan_handle_t tx = s_tx;
     if (!tx) {
@@ -223,8 +270,8 @@ esp_err_t pod_audio_play(const char *path)
         .output_bits = 32,
         .volume_db = 0.0f,
         .on_event = audio_event_cb,
-        .on_meta = NULL,
-        .on_pcm = NULL,
+        .on_meta = s_meta_capture ? play_meta_cb : NULL,
+        .on_pcm = s_pcm_cb ? pcm_bridge : NULL,
         .user = NULL,
     };
 
@@ -235,9 +282,13 @@ esp_err_t pod_audio_play(const char *path)
                  esp_err_to_name(err), dec_err);
         s_state = POD_AUDIO_ERROR;
         ESP_LOGE(TAG, "begin %s failed: %s dec=%d", path, esp_err_to_name(err), dec_err);
+        s_play_meta_ready = false;
+        audio_meta_clear(&s_play_meta);
         ret = err;
         goto done;
     }
+    s_play_meta.valid = s_meta_capture;
+    s_play_meta_ready = s_meta_capture;
 
     /* The decoder applies the stream rate to I2S internally. Tell the DAC
      * which rate family it is receiving as soon as the format is known. */
@@ -294,6 +345,8 @@ esp_err_t pod_audio_stop(void)
     if (espaudiocore_is_running()) {
         err = espaudiocore_stop();
     }
+    s_play_meta_ready = false;
+    audio_meta_clear(&s_play_meta);
     s_state = POD_AUDIO_IDLE;
     audio_unlock();
     return err;
@@ -409,6 +462,26 @@ void pod_audio_probe_clear(void)
     audio_lock();
     probe_meta_clear_unlocked();
     audio_unlock();
+}
+
+bool pod_audio_take_play_meta(pod_audio_metadata_t *out)
+{
+    if (!out) return false;
+    audio_lock();
+    if (!s_play_meta_ready) {
+        audio_unlock();
+        return false;
+    }
+    *out = s_play_meta;
+    memset(&s_play_meta, 0, sizeof(s_play_meta));
+    s_play_meta_ready = false;
+    audio_unlock();
+    return true;
+}
+
+void pod_audio_play_meta_clear(pod_audio_metadata_t *meta)
+{
+    audio_meta_clear(meta);
 }
 
 bool pod_audio_take_eos(void)

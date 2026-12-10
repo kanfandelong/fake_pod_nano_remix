@@ -6,10 +6,15 @@
  */
 
 #include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_check.h"
@@ -34,6 +39,7 @@
 #include "pod_storage.h"
 #include "pod_font.h"
 #include "pod_audio.h"
+#include "pod_dac2.h"
 #include "pod_ui.h"
 
 #include "co5300_init_cmds.h"
@@ -141,7 +147,9 @@ static esp_err_t display_touch_init(esp_lcd_panel_handle_t *panel_out,
     ESP_RETURN_ON_ERROR(esp_lcd_panel_set_gap(*panel_out, LCD_X_GAP, LCD_Y_GAP),
                         TAG, "panel gap");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(*panel_out, true), TAG, "panel on");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_co5300_set_brightness(*panel_out, 80),
+    /* Keep the backlight off until the first boot frame is fully rendered,
+     * so boot.img (or the fallback splash) is the first visible screen. */
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_co5300_set_brightness(*panel_out, 0),
                         TAG, "brightness");
 
     esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_CST820_CONFIG();
@@ -236,6 +244,230 @@ static void build_bringup_screen(lv_display_t *disp)
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -94);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Early boot screen                                                           */
+/* -------------------------------------------------------------------------- */
+
+#define BOOT_W 460
+#define BOOT_H 460
+#define BOOT_BGR_BYTES ((size_t)BOOT_W * BOOT_H * 3)
+#define BOOT_BGRA_BYTES ((size_t)BOOT_W * BOOT_H * 4)
+#define BOOT_RGB565_BYTES ((size_t)BOOT_W * BOOT_H * 2)
+
+extern const uint8_t _binary_enter_splash_day_bgr_bin_start[]
+    asm("_binary_enter_splash_day_bgr_bin_start");
+extern const uint8_t _binary_enter_splash_day_bgr_bin_end[]
+    asm("_binary_enter_splash_day_bgr_bin_end");
+
+typedef enum {
+    BOOT_STAGE_BOOT = 0,
+    BOOT_STAGE_DISPLAY,
+    BOOT_STAGE_STORAGE,
+    BOOT_STAGE_SPLASH,
+    BOOT_STAGE_FONTS,
+    BOOT_STAGE_DAC,
+    BOOT_STAGE_AUDIO,
+    BOOT_STAGE_DAC2,
+    BOOT_STAGE_UI,
+    BOOT_STAGE_READY,
+} boot_stage_t;
+
+static const char *const s_boot_stage_names[] = {
+    "BOOT", "DISPLAY", "STORAGE", "SPLASH", "FONTS",
+    "DAC", "AUDIO", "DAC2", "UI", "READY",
+};
+
+static volatile boot_stage_t s_boot_stage;
+static lv_obj_t *s_boot_status;
+static lv_obj_t *s_boot_bar;
+static lv_timer_t *s_boot_timer;
+static lv_image_dsc_t s_boot_dsc;
+static uint8_t *s_boot_owned_image;
+
+static void boot_stage_set(boot_stage_t stage)
+{
+    s_boot_stage = stage;
+}
+
+static void boot_status_refresh(void)
+{
+    if (!s_boot_status) return;
+    boot_stage_t stage = s_boot_stage;
+    if ((int)stage < 0 || stage >= (int)(sizeof(s_boot_stage_names) /
+                                         sizeof(s_boot_stage_names[0]))) {
+        stage = BOOT_STAGE_READY;
+    }
+    lv_label_set_text_fmt(s_boot_status, "> %s", s_boot_stage_names[stage]);
+    if (s_boot_bar) {
+        lv_bar_set_value(s_boot_bar, (int)stage * 100 /
+                         (int)(sizeof(s_boot_stage_names) /
+                               sizeof(s_boot_stage_names[0]) - 1u),
+                         LV_ANIM_OFF);
+    }
+}
+
+static void boot_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    boot_status_refresh();
+}
+
+static uint8_t *boot_read_file(const char *path, size_t size)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    uint8_t *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    bool ok = fread(buf, 1, size, fp) == size;
+    fclose(fp);
+    if (!ok) {
+        heap_caps_free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static uint8_t *boot_image_load(void)
+{
+    const char *path = "/sdcard/night7/boot.img";
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    size_t size = (size_t)st.st_size;
+
+    if (size == BOOT_BGR_BYTES) {
+        uint8_t *buf = boot_read_file(path, size);
+        if (buf) ESP_LOGI(TAG, "boot.img: %u-byte BGR", (unsigned)size);
+        return buf;
+    }
+
+    if (size == BOOT_BGRA_BYTES) {
+        uint8_t *src = boot_read_file(path, size);
+        if (!src) return NULL;
+        uint8_t *dst = heap_caps_malloc(BOOT_BGR_BYTES, MALLOC_CAP_SPIRAM);
+        if (dst) {
+            for (size_t i = 0; i < (size_t)BOOT_W * BOOT_H; i++) {
+                dst[i * 3 + 0] = src[i * 4 + 0];
+                dst[i * 3 + 1] = src[i * 4 + 1];
+                dst[i * 3 + 2] = src[i * 4 + 2];
+            }
+        }
+        heap_caps_free(src);
+        if (dst) ESP_LOGI(TAG, "boot.img: BGRA converted to BGR");
+        return dst;
+    }
+
+    if (size == BOOT_RGB565_BYTES) {
+        uint8_t *src = boot_read_file(path, size);
+        if (!src) return NULL;
+        uint8_t *dst = heap_caps_malloc(BOOT_BGR_BYTES, MALLOC_CAP_SPIRAM);
+        if (dst) {
+            const uint16_t *p = (const uint16_t *)src;
+            for (size_t i = 0; i < (size_t)BOOT_W * BOOT_H; i++) {
+                uint16_t v = p[i];
+                dst[i * 3 + 0] = (uint8_t)((v & 0x1Fu) << 3);
+                dst[i * 3 + 1] = (uint8_t)(((v >> 5) & 0x3Fu) << 2);
+                dst[i * 3 + 2] = (uint8_t)(((v >> 11) & 0x1Fu) << 3);
+            }
+        }
+        heap_caps_free(src);
+        if (dst) ESP_LOGI(TAG, "boot.img: RGB565 converted to BGR");
+        return dst;
+    }
+
+    ESP_LOGW(TAG, "boot.img ignored: %u bytes (expected %u BGR)",
+             (unsigned)size, (unsigned)BOOT_BGR_BYTES);
+    return NULL;
+}
+
+static void boot_screen_show(lv_display_t *disp, const uint8_t *image,
+                             bool is_boot_image)
+{
+    lv_obj_t *scr = lv_display_get_screen_active(disp);
+    lv_obj_clean(scr);
+    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x050506), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    s_boot_status = NULL;
+    s_boot_bar = NULL;
+    s_boot_timer = NULL;
+
+    if (image) {
+        memset(&s_boot_dsc, 0, sizeof(s_boot_dsc));
+        s_boot_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_boot_dsc.header.cf = LV_COLOR_FORMAT_RGB888;
+        s_boot_dsc.header.w = BOOT_W;
+        s_boot_dsc.header.h = BOOT_H;
+        s_boot_dsc.header.stride = BOOT_W * 3;
+        s_boot_dsc.data_size = BOOT_BGR_BYTES;
+        s_boot_dsc.data = image;
+        lv_obj_t *img = lv_image_create(scr);
+        lv_image_set_src(img, &s_boot_dsc);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    if (is_boot_image) return;
+
+    lv_obj_t *panel = lv_obj_create(scr);
+    lv_obj_set_size(panel, 428, 196);
+    lv_obj_set_pos(panel, 16, 248);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x050506), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_80, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(0x5E5E66), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_radius(panel, 14, 0);
+    lv_obj_set_style_pad_all(panel, 14, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(panel);
+    lv_label_set_text(title, "POD NANO  /  BOOT");
+    lv_obj_set_style_text_color(title, lv_color_hex(0xF4F1EA), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+
+    lv_obj_t *sub = lv_label_create(panel);
+    lv_label_set_text(sub, "initializing...");
+    lv_obj_set_style_text_color(sub, lv_color_hex(0x8A8882), 0);
+    lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
+    lv_obj_set_pos(sub, 0, 30);
+
+    s_boot_status = lv_label_create(panel);
+    lv_obj_set_style_text_color(s_boot_status, lv_color_hex(0x9FD8A0), 0);
+    lv_obj_set_style_text_font(s_boot_status, &lv_font_montserrat_16, 0);
+    lv_obj_set_pos(s_boot_status, 0, 62);
+    lv_label_set_text(s_boot_status, "> BOOT");
+
+    lv_obj_t *hint = lv_label_create(panel);
+    lv_label_set_text(hint, "boot.img: fallback splash");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x5E5E66), 0);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
+    lv_obj_set_pos(hint, 0, 96);
+
+    s_boot_bar = lv_bar_create(panel);
+    lv_obj_set_size(s_boot_bar, 388, 8);
+    lv_obj_set_pos(s_boot_bar, 0, 142);
+    lv_bar_set_range(s_boot_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_boot_bar, lv_color_hex(0x2A2A2E),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_boot_bar, lv_color_hex(0x9FD8A0),
+                              LV_PART_INDICATOR);
+
+    s_boot_timer = lv_timer_create(boot_timer_cb, 100, NULL);
+    boot_status_refresh();
+}
+
+static void boot_screen_stop(void)
+{
+    if (s_boot_timer) {
+        lv_timer_delete(s_boot_timer);
+        s_boot_timer = NULL;
+    }
+    s_boot_status = NULL;
+    s_boot_bar = NULL;
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "POD NANO starting on ESP-IDF %s", esp_get_idf_version());
@@ -243,7 +475,39 @@ void app_main(void)
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_io_handle_t panel_io = NULL;
     esp_lcd_touch_handle_t touch = NULL;
+    boot_stage_set(BOOT_STAGE_DISPLAY);
     ESP_ERROR_CHECK(display_touch_init(&panel, &panel_io, &touch));
+
+    /* SD must be mounted before we can decide between boot.img and the
+     * built-in day splash.  The panel stays dark during this short window. */
+    boot_stage_set(BOOT_STAGE_STORAGE);
+    esp_err_t storage_err = pod_storage_init();
+    if (storage_err != ESP_OK) {
+        ESP_LOGW(TAG, "storage init failed: %s", esp_err_to_name(storage_err));
+    }
+
+    boot_stage_set(BOOT_STAGE_SPLASH);
+    s_boot_owned_image = boot_image_load();
+    size_t fallback_len = (size_t)(_binary_enter_splash_day_bgr_bin_end -
+                                   _binary_enter_splash_day_bgr_bin_start);
+    const uint8_t *boot_frame = s_boot_owned_image;
+    bool is_boot_image = boot_frame != NULL;
+    if (!boot_frame && fallback_len >= BOOT_BGR_BYTES) {
+        boot_frame = _binary_enter_splash_day_bgr_bin_start;
+    }
+
+    lv_display_t *disp = NULL;
+    ESP_ERROR_CHECK(pod_display_init(panel, panel_io, touch, &disp));
+    boot_screen_show(disp, boot_frame, is_boot_image);
+    lv_refr_now(disp);
+    (void)esp_lcd_panel_co5300_set_brightness(panel, 80);
+    ESP_ERROR_CHECK(pod_display_start());
+
+    boot_stage_set(BOOT_STAGE_FONTS);
+    esp_err_t font_err = pod_font_init();
+    if (font_err != ESP_OK) {
+        ESP_LOGW(TAG, "font partition unavailable: %s", esp_err_to_name(font_err));
+    }
 
     cs43131_config_t dac_cfg = {
         .i2c_bus = s_i2c_bus,
@@ -253,45 +517,50 @@ void app_main(void)
         .asp_master = false,
         .volume_db = 0.0f,
     };
-    esp_err_t storage_err = pod_storage_init();
-    if (storage_err != ESP_OK) {
-        ESP_LOGW(TAG, "storage init failed: %s", esp_err_to_name(storage_err));
-    }
-
-    esp_err_t font_err = pod_font_init();
-    if (font_err != ESP_OK) {
-        ESP_LOGW(TAG, "font partition unavailable: %s", esp_err_to_name(font_err));
-    }
-
+    boot_stage_set(BOOT_STAGE_DAC);
     esp_err_t dac_err = cs43131_init(&dac_cfg);
     if (dac_err != ESP_OK) {
         ESP_LOGW(TAG, "CS43131 init failed (%s); continuing without DAC",
                  esp_err_to_name(dac_err));
     }
 
+    boot_stage_set(BOOT_STAGE_AUDIO);
     esp_err_t audio_err = pod_audio_init();
     if (audio_err != ESP_OK) {
         ESP_LOGW(TAG, "audio init failed: %s", esp_err_to_name(audio_err));
     }
 
-    lv_display_t *disp = NULL;
-    ESP_ERROR_CHECK(pod_display_init(panel, panel_io, touch, &disp));
+    boot_stage_set(BOOT_STAGE_DAC2);
+    esp_err_t dac2_err = pod_dac2_init();
+    if (dac2_err != ESP_OK) {
+        ESP_LOGW(TAG, "DAC2 init failed: %s", esp_err_to_name(dac2_err));
+    } else {
+        pod_audio_set_pcm_cb(pod_dac2_feed_pcm, NULL);
+    }
 
+    boot_stage_set(BOOT_STAGE_UI);
+    lv_lock();
+    boot_screen_stop();
     esp_err_t ui_err = pod_ui_start(disp, panel);
     if (ui_err != ESP_OK) {
         ESP_LOGW(TAG, "pod_ui_start failed (%s); using bring-up screen",
                  esp_err_to_name(ui_err));
         build_bringup_screen(disp);
     }
+    lv_unlock();
 
-    ESP_ERROR_CHECK(pod_display_start());
+    if (s_boot_owned_image) {
+        heap_caps_free(s_boot_owned_image);
+        s_boot_owned_image = NULL;
+    }
+    boot_stage_set(BOOT_STAGE_READY);
     ESP_LOGI(TAG, "UI ready");
 
     esp_err_t dbg_err = pod_debug_start(s_i2c_bus);
     if (dbg_err != ESP_OK) {
         ESP_LOGW(TAG, "debug console unavailable: %s", esp_err_to_name(dbg_err));
     }
-    
+
     esp_pm_config_t pm_config = {
         .max_freq_mhz = 240,
         .min_freq_mhz = 80,

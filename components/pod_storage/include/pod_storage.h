@@ -53,10 +53,15 @@ esp_err_t pod_storage_sd_space(uint64_t *total, uint64_t *free_bytes);
 esp_err_t pod_storage_littlefs_space(uint64_t *total, uint64_t *used);
 esp_err_t pod_storage_dir_size(const char *path, uint64_t *bytes);
 
-/* List direct children. Directories are returned before files, then by name.
- * The caller owns the returned array and frees it with pod_storage_free_entries. */
+/* List direct children.  The legacy call sorts directories before files and
+ * then by name.  pod_storage_list_dir_order() can preserve the filesystem's
+ * readdir order when sort is false.  The caller owns the returned array and
+ * frees it with pod_storage_free_entries(). */
 esp_err_t pod_storage_list_dir(const char *path, pod_dir_entry_t **entries,
                                size_t *count, size_t max_entries);
+esp_err_t pod_storage_list_dir_order(const char *path,
+                                     pod_dir_entry_t **entries, size_t *count,
+                                     size_t max_entries, bool sort);
 void pod_storage_free_entries(pod_dir_entry_t *entries);
 
 #ifdef __cplusplus

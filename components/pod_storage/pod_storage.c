@@ -230,8 +230,9 @@ static int entry_cmp(const void *a, const void *b)
     return strcasecmp(ea->name, eb->name);
 }
 
-esp_err_t pod_storage_list_dir(const char *path, pod_dir_entry_t **entries,
-                               size_t *count, size_t max_entries)
+esp_err_t pod_storage_list_dir_order(const char *path,
+                                     pod_dir_entry_t **entries, size_t *count,
+                                     size_t max_entries, bool sort)
 {
     if (!path || !entries || !count || max_entries == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -281,10 +282,18 @@ esp_err_t pod_storage_list_dir(const char *path, pod_dir_entry_t **entries,
     }
     closedir(dir);
 
-    qsort(arr, n, sizeof(*arr), entry_cmp);
+    if (sort) {
+        qsort(arr, n, sizeof(*arr), entry_cmp);
+    }
     *entries = arr;
     *count = n;
     return ESP_OK;
+}
+
+esp_err_t pod_storage_list_dir(const char *path, pod_dir_entry_t **entries,
+                               size_t *count, size_t max_entries)
+{
+    return pod_storage_list_dir_order(path, entries, count, max_entries, true);
 }
 
 void pod_storage_free_entries(pod_dir_entry_t *entries)

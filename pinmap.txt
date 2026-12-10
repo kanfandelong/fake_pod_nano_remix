@@ -28,10 +28,15 @@
 #define AUDIO_I2S_DO_IO 39  // DIN
 #define CS43131_RST 41
 
-#define BAT_ADC_PIN 1
+#define BAT_ADC_PIN 1 // 0.5 divider (ADC sees 1/2 pack); 3.8V nominal / 4.2V full
 
 #define MIC_TYPE_PDM
 #define MIC_I2S_PORT I2S_NUM_0
 #define MIC_PDM_DATA 46
 #define MIC_PDM_SCK 45
+
+// DAC 2  仅左声道
+#define DAC2_DIN 42
+#define DAC2_BCK 44
+#define DAC2_LRCK 43
 
