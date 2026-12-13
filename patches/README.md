@@ -1,16 +1,10 @@
-# espaudiocore local patch
+# Legacy espaudiocore patch
 
-`espaudiocore` is a separate repository, included here as a submodule pinned to
-commit `e3965a6` (`feat(audio_source_fs): add POSIX file source mode`).
+This patch is retained for historical reference only. The current
+`espaudiocore` submodule already contains the metadata-only probe API
+(`espaudiocore_probe()`), so **do not apply this patch** to the pinned
+submodule.
 
-The firmware in this repository was developed against a working tree that also
-carries a few uncommitted espaudiocore changes. They are intentionally kept out
-of the espaudiocore repository and preserved here as a patch:
-
-```powershell
-git submodule update --init espaudiocore
-git -C espaudiocore apply ..\patches\espaudiocore-local-changes.patch
-```
-
-The patch adds an `espaudiocore_probe_file()` metadata probe used by the
-storage/library screens.
+If you are working with an old checkout that predates the probe API, the
+patch can still be applied manually, but it will conflict with current
+submodule revisions.
