@@ -6782,6 +6782,7 @@ static void storage_card(int y, const char *name, uint64_t used,
 static void build_settings_storage(void)
 {
     page_begin("STORAGE");
+    format_armed = false;
 
     lv_obj_t *back = lv_button_create(ui.page);
     lv_obj_set_size(back, 96, 38);
@@ -6837,6 +6838,23 @@ static void build_settings_storage(void)
     (void)pod_storage_dir_size(POD_STORAGE_CACHE_ROOT, &cache_size);
     /* Cache lives on TF; show its footprint against the card capacity. */
     storage_card(y, ".CACHE", cache_size, tf_total, tf_free, tf_ok);
+
+    format_status = settings_action("Internal storage",
+                                    "Erase LittleFS user data",
+                                    520, "FORMAT", format_fs_cb);
+    save_status = settings_action(
+        "Playback data",
+        "Save play count, song stats and last track now",
+        606, "SAVE", save_data_cb);
+
+    lv_obj_t *hint = mk_label(
+        ui.page,
+        "Playback data is also written automatically while playing; this "
+        "button forces a save now.",
+        F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 700);
 
     ESP_LOGI(TAG, "storage: sram %u/%u psram %u/%u tf %llu/%llu "
              "lfs %llu/%llu nvs %llu/%llu cache %llu",
