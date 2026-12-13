@@ -26,15 +26,33 @@ esp_err_t pod_display_init(esp_lcd_panel_handle_t panel,
 
 esp_err_t pod_display_start(void);
 
+/* Pause/resume only LVGL's display refresh timer.  Application timers and
+ * playback logic continue to run via lv_timer_handler(). */
+void pod_display_set_refresh_paused(bool paused);
+
+/* Panel SPI/QSPI clock selected when the panel IO was created.  The value is
+ * reported by main after display_touch_init(); it cannot be changed at run
+ * time because esp_lcd_panel_io_spi fixes the clock per SPI device. */
+void pod_display_note_spi_clock_mhz(int mhz);
+int pod_display_spi_clock_mhz(void);
+
+/* Read raw RGB888 pixels from the CO5300 frame memory.  x/y are panel RAM
+ * coordinates (not LVGL coordinates), row-major BGR bytes. */
+esp_err_t pod_display_read_gram(int x, int y, int width, int height,
+                                uint8_t *rgb, size_t rgb_size);
+
 typedef struct {
     bool valid;
-    float x_scale;
-    float x_offset;
-    float y_scale;
-    float y_offset;
+    /* 9-point quadratic fit in normalized raw coordinates:
+     *   u = (raw_x - 230) / 160, v = (raw_y - 230) / 160
+     *   screen_x = x_coef[0] + x_coef[1]*u + x_coef[2]*v
+     *            + x_coef[3]*u*u + x_coef[4]*u*v + x_coef[5]*v*v
+     *   screen_y uses y_coef[] analogously. */
+    float x_coef[6];
+    float y_coef[6];
 } pod_touch_calibration_t;
 
-/* Raw -> screen mapping: screen = raw * scale + offset. */
+/* Raw -> screen mapping: 9-point quadratic in normalized raw coordinates. */
 void pod_display_touch_calibration_get(pod_touch_calibration_t *out);
 esp_err_t pod_display_touch_calibration_set(const pod_touch_calibration_t *cal);
 esp_err_t pod_display_touch_calibration_reset(void);

@@ -35,6 +35,9 @@ typedef struct {
     bool is_audio;
 } pod_dir_entry_t;
 
+/* Mounts NVS, microSD and LittleFS.  Returns an error when NVS or the microSD
+ * card cannot be mounted; main.c pauses boot and offers a card retry.  Safe to
+ * call again after a failed mount to retry. */
 esp_err_t pod_storage_init(void);
 
 bool pod_storage_sd_ready(void);

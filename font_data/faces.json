@@ -9,13 +9,13 @@
       "pixel_size": 16,
       "bpp": 4,
       "file": "cjk16.bin",
-      "length": 3983926
+      "length": 3988967
     },
     {
       "pixel_size": 24,
       "bpp": 2,
       "file": "cjk24.bin",
-      "length": 3186692
+      "length": 3194421
     }
   ]
 }

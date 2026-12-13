@@ -12,7 +12,10 @@
 extern "C" {
 #endif
 
+/* Builds the UI on a new off-screen screen.  Call pod_ui_activate() when the
+ * boot progress has reached 100% to replace the boot screen. */
 esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel);
+void pod_ui_activate(void);
 
 /* Debug/console helpers: switch tabs and open the queue overlay without touch. */
 void pod_ui_show_tab(int tab);
@@ -27,6 +30,8 @@ void pod_ui_toggle_cover_only(void);
 void pod_ui_screen_toggle(void);
 void pod_ui_save_data(void);
 void pod_ui_set_auto_off(int seconds);
+void pod_ui_set_language(int language);
+int pod_ui_get_language(void);
 void pod_ui_show_storage(void);
 void pod_ui_show_touch_cal(void);
 void pod_ui_set_repeat(int mode); /* 0=off, 1=all, 2=one */

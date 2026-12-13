@@ -3,7 +3,7 @@
 The flash layout reserves an 8 MB raw data partition for fonts:
 
 ```text
-font, data, 0x40, 0x410000, 0x800000
+font, data, 0x40, 0x800000, 0x800000
 ```
 
 ## Packed image (version 2)

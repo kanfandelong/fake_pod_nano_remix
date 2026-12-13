@@ -164,8 +164,20 @@ esp_err_t pod_storage_init(void)
         return nvs_err;
     }
 
-    (void)mount_sd();
-    (void)mount_littlefs();
+    /* The SD card is mandatory: without it the library, cover cache and
+     * boot.img are all unavailable.  main.c pauses boot and offers a retry
+     * button instead of continuing into a half-initialized UI. */
+    if (!s_sd_ready) {
+        esp_err_t sd_err = mount_sd();
+        if (sd_err != ESP_OK) {
+            ESP_LOGE(TAG, "microSD unavailable; storage init aborted");
+            return sd_err;
+        }
+    }
+
+    if (!s_littlefs_ready) {
+        (void)mount_littlefs();
+    }
 
     if (s_sd_ready) {
         (void)pod_storage_mkdir_p(POD_STORAGE_MUSIC_ROOT);

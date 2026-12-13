@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #include "esp_lcd_co5300.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "psa/crypto.h"
@@ -49,10 +51,21 @@
 #include "pod_dac2.h"
 #include "pod_display.h"
 #include "pod_font.h"
+#include "pod_ui_i18n.h"
+#include "pod_sideload.h"
 #include "heart_icons.h"
 #include "pod_storage.h"
 
 static const char *TAG = "pod_ui";
+
+/* Every user-visible label goes through the runtime language lookup.  The
+ * English text is the key; unknown/dynamic strings fall through unchanged. */
+#define lv_label_set_text(obj, text) \
+    lv_label_set_text((obj), T(text))
+#define lv_label_set_text_fmt(obj, fmt, ...) \
+    lv_label_set_text_fmt((obj), T(fmt), ##__VA_ARGS__)
+#define lv_label_set_text_static(obj, text) \
+    lv_label_set_text_static((obj), T(text))
 
 /* -------------------------------------------------------------------------- */
 /* Design tokens                                                              */
@@ -104,6 +117,15 @@ static lv_font_t font_section_cn;
 static lv_font_t font_now_cn;
 static lv_font_t font_body_cn;
 static lv_font_t font_small_cn;
+/* Latin UI fonts get a CJK fallback so mixed/translated labels never render
+ * as empty boxes.  The fallback is only consulted for glyphs Montserrat does
+ * not contain. */
+static lv_font_t font_latin_title;
+static lv_font_t font_latin_now;
+static lv_font_t font_latin_section;
+static lv_font_t font_latin_body;
+static lv_font_t font_latin_small;
+static lv_font_t font_latin_micro;
 static const lv_font_t *cjk_fallback;
 static const lv_font_t *F_TITLE_CN = &font_title_cn;
 static const lv_font_t *F_SECTION_CN = &font_section_cn;
@@ -126,6 +148,26 @@ static void init_cn_fonts(void)
     }
 
     cjk_fallback = cjk16 ? cjk16 : &lv_font_source_han_sans_sc_16_cjk;
+
+    font_latin_title = lv_font_montserrat_28;
+    font_latin_title.fallback = cjk24 ? cjk24 : cjk_fallback;
+    font_latin_now = lv_font_montserrat_24;
+    font_latin_now.fallback = cjk24 ? cjk24 : cjk_fallback;
+    font_latin_section = lv_font_montserrat_20;
+    font_latin_section.fallback = cjk_fallback;
+    font_latin_body = lv_font_montserrat_16;
+    font_latin_body.fallback = cjk_fallback;
+    font_latin_small = lv_font_montserrat_14;
+    font_latin_small.fallback = cjk_fallback;
+    font_latin_micro = lv_font_montserrat_12;
+    font_latin_micro.fallback = cjk_fallback;
+
+    F_TITLE = &font_latin_title;
+    F_NOW = &font_latin_now;
+    F_SECTION = &font_latin_section;
+    F_BODY = &font_latin_body;
+    F_SMALL = &font_latin_small;
+    F_MICRO = &font_latin_micro;
 
     font_title_cn = lv_font_montserrat_28;
     font_title_cn.fallback = cjk24 ? cjk24 : cjk_fallback;
@@ -195,6 +237,8 @@ typedef struct {
     char files_cwd[512];
     bool lib_root;
     bool library_add_mode;
+    bool sideload_pick;
+    bool font_pick;
     bool files_root;
     bool lib_favorites;
     size_t lib_fav_page;
@@ -215,13 +259,26 @@ typedef struct {
     int brightness;
     int auto_off_sec;
     int autosave_min;
+    int lyrics_offset_ms;
+    int language;
     bool gapless;
     bool file_sort;
+    bool display_80mhz;
     bool dac2_enabled;
+    bool dac2_touch;
     bool bass_filter;
     int bass_cutoff_hz;
     int bass_gain_db;
     bool screen_off;
+    bool screen_dimmed;
+    int64_t screen_dim_start_us;
+    int64_t screen_off_at_us;
+    int panel_brightness;
+    bool fade_active;
+    int fade_from;
+    int fade_to;
+    int64_t fade_start_us;
+    int fade_duration_ms;
     bool cover_only;
     bool touch_enabled;
     bool song_stats_enabled;
@@ -317,6 +374,7 @@ static volatile bool s_pending_top_list;
 static volatile bool s_pending_fav_toggle;
 static volatile bool s_pending_favorites;
 static volatile bool s_pending_lyrics_toggle;
+static volatile int s_pending_language = -1;
 static volatile bool s_resume_lyrics; /* reopen lyrics once the next track's probe finishes */
 static volatile int s_pending_repeat = -1;
 static volatile bool s_pending_next;
@@ -407,6 +465,12 @@ static void cover_retire_poll(void)
 
 void pod_ui_rebuild(void);
 static void queue_overlay_close(void);
+static void lyrics_enter(void);
+static void lyrics_exit(void);
+static void now_page_gesture_cb(lv_event_t *event);
+static void lyrics_gesture_cb(lv_event_t *event);
+static void queue_gesture_cb(lv_event_t *event);
+static void settings_font_open_cb(lv_event_t *event);
 
 /* -------------------------------------------------------------------------- */
 /* Small style helpers                                                        */
@@ -665,9 +729,12 @@ static void settings_load(void)
     uint8_t g;
     uint8_t song_stats;
     uint8_t dac2;
+    uint8_t dac2_touch;
     uint8_t bass_iir;
     uint16_t bass_cut;
     int8_t bass_gain;
+    int16_t lyric_off;
+    uint8_t lang;
     if (nvs_get_u8(h, "bright", &b) == ESP_OK && b >= 10 && b <= 100) {
         ui.brightness = b;
     }
@@ -693,8 +760,15 @@ static void settings_load(void)
     if (nvs_get_u8(h, "filesort", &file_sort) == ESP_OK) {
         ui.file_sort = file_sort != 0;
     }
+    uint8_t display_80mhz;
+    if (nvs_get_u8(h, "disp80", &display_80mhz) == ESP_OK) {
+        ui.display_80mhz = display_80mhz != 0;
+    }
     if (nvs_get_u8(h, "dac2", &dac2) == ESP_OK) {
         ui.dac2_enabled = dac2 != 0;
+    }
+    if (nvs_get_u8(h, "dac2_touch", &dac2_touch) == ESP_OK) {
+        ui.dac2_touch = dac2_touch != 0;
     }
     if (nvs_get_u8(h, "bass_iir", &bass_iir) == ESP_OK) {
         ui.bass_filter = bass_iir != 0;
@@ -707,7 +781,15 @@ static void settings_load(void)
         bass_gain >= -24 && bass_gain <= 24) {
         ui.bass_gain_db = bass_gain;
     }
+    if (nvs_get_i16(h, "lyric_off", &lyric_off) == ESP_OK &&
+        lyric_off >= -2000 && lyric_off <= 2000) {
+        ui.lyrics_offset_ms = lyric_off;
+    }
+    if (nvs_get_u8(h, "lang", &lang) == ESP_OK && lang <= 1) {
+        ui.language = lang;
+    }
     nvs_close(h);
+    pod_ui_i18n_set(ui.language ? pod_ui_tr_zh : pod_ui_tr_en);
 }
 
 static void settings_save(void)
@@ -721,18 +803,23 @@ static void settings_save(void)
     (void)nvs_set_u8(h, "gapless", ui.gapless ? 1 : 0);
     (void)nvs_set_u8(h, "songstats", ui.song_stats_enabled ? 1 : 0);
     (void)nvs_set_u8(h, "filesort", ui.file_sort ? 1 : 0);
+    (void)nvs_set_u8(h, "disp80", ui.display_80mhz ? 1 : 0);
     (void)nvs_set_u8(h, "dac2", ui.dac2_enabled ? 1 : 0);
+    (void)nvs_set_u8(h, "dac2_touch", ui.dac2_touch ? 1 : 0);
     (void)nvs_set_u8(h, "bass_iir", ui.bass_filter ? 1 : 0);
     (void)nvs_set_u16(h, "bass_cut", (uint16_t)ui.bass_cutoff_hz);
     (void)nvs_set_i8(h, "bass_gain", (int8_t)ui.bass_gain_db);
+    (void)nvs_set_i16(h, "lyric_off", (int16_t)ui.lyrics_offset_ms);
+    (void)nvs_set_u8(h, "lang", (uint8_t)(ui.language ? 1 : 0));
     (void)nvs_commit(h);
     nvs_close(h);
     ESP_LOGI(TAG, "settings saved: bright=%d vol=%d auto_off=%d autosave=%d "
              "gapless=%d songstats=%d filesort=%d dac2=%d bass_iir=%d "
-             "bass_cut=%d bass_gain=%d",
+             "bass_cut=%d bass_gain=%d disp80=%d dac2_touch=%d",
              ui.brightness, ui.volume_db, ui.auto_off_sec, ui.autosave_min,
              ui.gapless, ui.song_stats_enabled, ui.file_sort, ui.dac2_enabled,
-             ui.bass_filter, ui.bass_cutoff_hz, ui.bass_gain_db);
+             ui.bass_filter, ui.bass_cutoff_hz, ui.bass_gain_db,
+             ui.display_80mhz, ui.dac2_touch);
 }
 
 #define PLAYBACK_FILE POD_STORAGE_USER_DATA "/playback.bin"
@@ -792,7 +879,11 @@ static void playback_load(void)
         if (!ui.now_artist[0]) {
             parent_name(ui.now_path, ui.now_artist, sizeof(ui.now_artist));
         }
-        ui.has_meta = ui.now_title[0] || ui.now_artist[0];
+        /* Only the text is restored from playback.bin; the cover and lyrics
+         * are not in memory yet.  Keep has_meta false so the first play of
+         * this track probes the file instead of taking the reuse-meta path
+         * and leaving the cover empty. */
+        ui.has_meta = false;
     }
     ui.play_dirty = false;
     ESP_LOGI(TAG, "playback loaded from littlefs: count=%" PRIu32
@@ -3007,6 +3098,8 @@ static void nav_clicked_cb(lv_event_t *event)
 {
     int tab = (int)(intptr_t)lv_event_get_user_data(event);
     if (tab < 0 || tab > 4) return;
+    ui.sideload_pick = false;
+    ui.font_pick = false;
     nav_apply_visibility(false);
     bool was_cover_only = ui.cover_only;
     ui.cover_only = false;
@@ -3026,26 +3119,100 @@ static void nav_clicked_cb(lv_event_t *event)
     pod_ui_rebuild();
 }
 
+static void screen_set_brightness(int value)
+{
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    if (value == ui.panel_brightness) return;
+    ui.panel_brightness = value;
+    if (ui.panel) {
+        (void)esp_lcd_panel_co5300_set_brightness(ui.panel, value);
+    }
+}
+
+static void screen_fade_start(int target, int duration_ms)
+{
+    if (target < 0) target = 0;
+    if (target > 100) target = 100;
+    if (!ui.panel || target == ui.panel_brightness || duration_ms <= 0) {
+        ui.fade_active = false;
+        screen_set_brightness(target);
+        return;
+    }
+    ui.fade_from = ui.panel_brightness;
+    ui.fade_to = target;
+    ui.fade_start_us = esp_timer_get_time();
+    ui.fade_duration_ms = duration_ms;
+    ui.fade_active = true;
+}
+
+static void screen_fade_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!ui.fade_active) return;
+
+    int64_t elapsed_ms = (esp_timer_get_time() - ui.fade_start_us) / 1000;
+    if (elapsed_ms >= ui.fade_duration_ms) {
+        ui.fade_active = false;
+        screen_set_brightness(ui.fade_to);
+        return;
+    }
+    int value = ui.fade_from +
+                (ui.fade_to - ui.fade_from) * (int)elapsed_ms /
+                    ui.fade_duration_ms;
+    screen_set_brightness(value);
+}
+
+static void screen_dim_cancel(void)
+{
+    if (!ui.screen_dimmed) return;
+    ui.screen_dimmed = false;
+    if (!ui.screen_off) {
+        screen_fade_start(ui.brightness, 400);
+    }
+    ESP_LOGI(TAG, "screen dim cancelled");
+}
+
+static void screen_dim_begin(void)
+{
+    if (ui.screen_off || ui.screen_dimmed) return;
+    ui.screen_dimmed = true;
+    ui.screen_dim_start_us = esp_timer_get_time();
+    ui.screen_off_at_us = ui.screen_dim_start_us + 5 * 1000000LL;
+    int dim = ui.brightness / 10;
+    if (dim < 1) dim = 1;
+    screen_fade_start(dim, 600);
+    ESP_LOGI(TAG, "screen dim: %d%% -> %d%%, off in 5s", ui.brightness, dim);
+}
+
 static void screen_power(bool on)
 {
     if (on) {
-        if (!ui.screen_off) return;
-        ui.screen_off = false;
-        if (ui.panel) {
-            (void)esp_lcd_panel_co5300_set_brightness(ui.panel, ui.brightness);
+        if (ui.screen_off) {
+            ui.screen_off = false;
+            pod_display_set_refresh_paused(false);
+            ui.panel_brightness = 0;
+            screen_fade_start(ui.brightness, 500);
+            update_touch_state();
+            ESP_LOGI(TAG, "screen on");
         }
+        screen_dim_cancel();
         ui.last_activity_us = esp_timer_get_time();
-        update_touch_state();
-        ESP_LOGI(TAG, "screen on");
-    } else {
-        if (ui.screen_off) return;
-        ui.screen_off = true;
-        if (ui.panel) {
-            (void)esp_lcd_panel_co5300_set_brightness(ui.panel, 0);
-        }
-        update_touch_state();
-        ESP_LOGI(TAG, "screen off");
+        return;
     }
+
+    if (ui.screen_off) return;
+    /* Do not restore the dim brightness just before switching off; that
+     * would flash the panel at full brightness for one frame. */
+    ui.screen_dimmed = false;
+    ui.screen_off = true;
+    ui.fade_active = false;
+    screen_set_brightness(0);
+    /* Stop pixel rendering but keep lv_timer_handler() running for playback
+     * progress, EOS handling and other application timers. */
+    pod_display_set_refresh_paused(true);
+    update_touch_state();
+    ESP_LOGI(TAG, "screen off");
 }
 
 static void cover_only_toggle(void)
@@ -3067,6 +3234,8 @@ static void indev_activity_cb(lv_event_t *event)
     /* Touch is disabled while the screen is off or while the pure-cover page
      * has no menu open; this callback only feeds the idle timer. */
     ui.last_activity_us = esp_timer_get_time();
+    screen_dim_cancel();
+    pod_dac2_haptic_play(POD_DAC2_HAPTIC_PRESS);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3419,6 +3588,8 @@ static int32_t browser_pos_get(const char *path);
 static void list_bind_row(list_row_t *row, size_t index);
 static void list_rebuild_window(size_t first);
 static void list_scroll_cb(lv_event_t *event);
+static void sideload_install_start(const char *path);
+static void font_install_start(const char *path);
 
 static void list_bind_row(list_row_t *row, size_t index)
 {
@@ -3484,6 +3655,7 @@ static void list_scroll_cb(lv_event_t *event)
     if (y < 0) y = 0;
     size_t first = (size_t)y / LIST_ROW_H;
     if (first != s_list.first) {
+        pod_dac2_haptic_play(POD_DAC2_HAPTIC_TICK);
         list_rebuild_window(first);
     }
 }
@@ -3493,6 +3665,22 @@ static void list_row_clicked_cb(lv_event_t *event)
     list_row_t *row = (list_row_t *)lv_event_get_user_data(event);
     if (!row || row->index >= s_eligible_count) return;
     pod_dir_entry_t *e = &ui.entries[s_eligible[row->index]];
+
+    if (ui.font_pick && ui.tab == 2 && !e->is_dir) {
+        const char *dot = strrchr(e->name, '.');
+        if (dot && strcasecmp(dot, ".bin") == 0) {
+            font_install_start(e->path);
+        }
+        return;
+    }
+
+    if (ui.sideload_pick && ui.tab == 2 && !e->is_dir) {
+        const char *dot = strrchr(e->name, '.');
+        if (dot && strcasecmp(dot, ".bin") == 0) {
+            sideload_install_start(e->path);
+        }
+        return;
+    }
 
     if (e->is_dir) {
         const char *current = (ui.tab == 1) ? ui.lib_cwd : ui.files_cwd;
@@ -3859,6 +4047,24 @@ static void browser_parent_cb(lv_event_t *event)
 {
     (void)event;
     char *path = (ui.tab == 1) ? ui.lib_cwd : ui.files_cwd;
+    if (ui.font_pick && ui.tab == 2 &&
+        (strcmp(path, "/sdcard") == 0 || strcmp(path, "/littlefs") == 0)) {
+        ui.font_pick = false;
+        ui.tab = 4;
+        ui.settings_page = 10;
+        set_tab_visual(4);
+        pod_ui_rebuild();
+        return;
+    }
+    if (ui.sideload_pick && ui.tab == 2 &&
+        (strcmp(path, "/sdcard") == 0 || strcmp(path, "/littlefs") == 0)) {
+        ui.sideload_pick = false;
+        ui.tab = 4;
+        ui.settings_page = 5;
+        set_tab_visual(4);
+        pod_ui_rebuild();
+        return;
+    }
     if (ui.tab == 1 && strcmp(path, pod_storage_music_root()) == 0) {
         ui.lib_root = true;
         pod_ui_rebuild();
@@ -4237,11 +4443,15 @@ static void build_files(void)
 {
     if (ui.files_root || !ui.files_cwd[0]) {
         build_files_roots();
-        return;
+    } else {
+        page_begin("FILES");
+        build_rows(ui.files_cwd, true, true);
     }
-
-    page_begin("FILES");
-    build_rows(ui.files_cwd, true, true);
+    if (ui.font_pick) {
+        lv_label_set_text_static(ui.top_title, "SELECT FONT IMAGE");
+    } else if (ui.sideload_pick) {
+        lv_label_set_text_static(ui.top_title, "SELECT APP IMAGE");
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4297,6 +4507,8 @@ static bool s_lyric_timed;
 static size_t s_lyric_current = (size_t)-1;
 static size_t s_lyric_word_current = (size_t)-1;
 static bool s_lyric_animating;
+static bool s_lyrics_transition;
+static int32_t s_cover_home_x;
 static size_t s_lyric_pending;
 static char *s_lyric_markup;
 static size_t s_lyric_markup_cap;
@@ -4651,9 +4863,11 @@ static void lyrics_toggle_cb(lv_event_t *event)
 {
     (void)event;
     if (!ui.has_lyrics) return;
-    ui.lyrics_page = !ui.lyrics_page;
-    if (!ui.lyrics_page) s_resume_lyrics = false;
-    pod_ui_rebuild();
+    if (ui.lyrics_page) {
+        lyrics_exit();
+    } else {
+        lyrics_enter();
+    }
 }
 
 #define LYRICS_ANCHOR_Y 100
@@ -4701,7 +4915,8 @@ static void lyrics_update_word_highlight(size_t idx)
         return;
     }
 
-    int64_t pos = pod_audio_position_ms();
+    int64_t pos = pod_audio_position_ms() - ui.lyrics_offset_ms;
+    if (pos < 0) pos = 0;
     size_t active = 0;
     for (size_t i = 0; i < line->word_count; i++) {
         if (line->words[i].time_ms <= (uint32_t)pos) {
@@ -4845,6 +5060,9 @@ static void build_lyrics_panel(void)
                               s_lyric_timed ? LV_SCROLLBAR_MODE_OFF
                                             : LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_pad_all(ui.np_lyrics_panel, 0, 0);
+    lv_obj_remove_flag(ui.np_lyrics_panel, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(ui.np_lyrics_panel, lyrics_gesture_cb,
+                        LV_EVENT_GESTURE, NULL);
 
     ui.np_lyrics_content = lv_obj_create(ui.np_lyrics_panel);
     lv_obj_set_width(ui.np_lyrics_content, 428);
@@ -4890,16 +5108,16 @@ static void build_lyrics_panel(void)
         lv_obj_align(ui.np_lyrics_text, LV_ALIGN_TOP_MID, 0, 12);
     }
 
-    lv_obj_add_flag(ui.np_cover, LV_OBJ_FLAG_HIDDEN);
+    lyrics_reset_progress();
     lyrics_sync_update();
 }
-
 static void lyrics_sync_update(void)
 {
     if (!ui.np_lyrics_text || !s_lyric_count || !s_lyric_timed) return;
     if (s_lyric_animating) return;
 
-    int64_t pos = pod_audio_position_ms();
+    int64_t pos = pod_audio_position_ms() - ui.lyrics_offset_ms;
+    if (pos < 0) pos = 0;
     size_t idx = lyric_index_at(pos);
     if (idx == s_lyric_current) {
         lyrics_update_word_highlight(idx);
@@ -4915,6 +5133,125 @@ static void lyrics_sync_update(void)
 
     s_lyric_current = idx;
     lyrics_fill_lines(idx);
+}
+
+static void lyrics_cover_done(lv_anim_t *anim)
+{
+    (void)anim;
+    if (ui.lyrics_page && ui.np_cover) {
+        lv_obj_add_flag(ui.np_cover, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void lyrics_enter_done(lv_anim_t *anim)
+{
+    (void)anim;
+    s_lyrics_transition = false;
+}
+
+static void lyrics_exit_done(lv_anim_t *anim)
+{
+    (void)anim;
+    if (ui.np_lyrics_panel) {
+        lv_obj_del(ui.np_lyrics_panel);
+    }
+    ui.np_lyrics_panel = NULL;
+    ui.np_lyrics_content = NULL;
+    ui.np_lyrics_text = NULL;
+    for (int i = 0; i < 9; i++) ui.np_lyrics_lines[i] = NULL;
+    s_lyrics_transition = false;
+    now_lyrics_visual();
+}
+
+static void lyrics_enter(void)
+{
+    if (!ui.has_lyrics || ui.lyrics_page || s_lyrics_transition ||
+        !ui.page || !ui.np_cover) {
+        return;
+    }
+
+    ui.lyrics_page = true;
+    s_resume_lyrics = true;
+    now_lyrics_visual();
+    s_lyrics_transition = true;
+
+    build_lyrics_panel();
+    if (!ui.np_lyrics_panel) {
+        ui.lyrics_page = false;
+        s_lyrics_transition = false;
+        now_lyrics_visual();
+        return;
+    }
+
+    /* Lyrics wait off the right edge, then slide in while the cover exits
+     * left. */
+    /* Keep the panel behind the transport/close buttons; the exiting cover
+     * still draws above it during the hand-off. */
+    lv_obj_move_to_index(ui.np_lyrics_panel, 0);
+    lv_obj_set_pos(ui.np_lyrics_panel, UI_W, 0);
+    lv_anim_del(ui.np_cover, NULL);
+    lv_obj_set_x(ui.np_cover, s_cover_home_x);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.np_cover);
+    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
+    lv_anim_set_values(&a, s_cover_home_x, s_cover_home_x - UI_W);
+    lv_anim_set_time(&a, 280);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+    lv_anim_set_ready_cb(&a, lyrics_cover_done);
+    lv_anim_start(&a);
+
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.np_lyrics_panel);
+    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
+    lv_anim_set_values(&a, UI_W, 16);
+    lv_anim_set_time(&a, 320);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_ready_cb(&a, lyrics_enter_done);
+    lv_anim_start(&a);
+}
+
+static void lyrics_exit(void)
+{
+    if (!ui.lyrics_page || s_lyrics_transition) return;
+
+    ui.lyrics_page = false;
+    s_resume_lyrics = false;
+    now_lyrics_visual();
+    s_lyrics_transition = true;
+    lyrics_anim_stop();
+
+    if (ui.np_cover) {
+        lv_anim_del(ui.np_cover, NULL);
+        lv_obj_remove_flag(ui.np_cover, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(ui.np_cover, s_cover_home_x - UI_W);
+
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, ui.np_cover);
+        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
+        lv_anim_set_values(&a, s_cover_home_x - UI_W, s_cover_home_x);
+        lv_anim_set_time(&a, 280);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+    }
+
+    if (ui.np_lyrics_panel) {
+        lv_anim_del(ui.np_lyrics_panel, NULL);
+        int32_t x = lv_obj_get_x(ui.np_lyrics_panel);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, ui.np_lyrics_panel);
+        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
+        lv_anim_set_values(&a, x, x + UI_W);
+        lv_anim_set_time(&a, 280);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+        lv_anim_set_ready_cb(&a, lyrics_exit_done);
+        lv_anim_start(&a);
+    } else {
+        s_lyrics_transition = false;
+    }
 }
 
 static void now_format_update(void)
@@ -5210,7 +5547,11 @@ static void queue_rows_update(lv_obj_t *list)
     if (first >= ui.queue_count) first = ui.queue_count - 1;
     if (ui.queue_count <= QUEUE_ROW_POOL) first = 0;
     if (first == s_queue_first) return;
+    bool had_first = s_queue_first != (size_t)-1;
     s_queue_first = first;
+    if (had_first) {
+        pod_dac2_haptic_play(POD_DAC2_HAPTIC_TICK);
+    }
 
     for (size_t j = 0; j < QUEUE_ROW_POOL; j++) {
         queue_row_t *r = &s_queue_rows[j];
@@ -5274,6 +5615,9 @@ static void queue_overlay_build(void)
     lv_obj_set_pos(ui.queue_overlay, 0, 0);
     panel_style(ui.queue_overlay, C_BG, 0);
     apply_cover_gradient(ui.queue_overlay);
+    lv_obj_remove_flag(ui.queue_overlay, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(ui.queue_overlay, queue_gesture_cb, LV_EVENT_GESTURE,
+                        NULL);
 
     lv_obj_t *title = mk_label(ui.queue_overlay, "UP NEXT", F_SECTION_CN, C_TEXT);
     lv_obj_set_pos(title, 20, 14);
@@ -5388,6 +5732,7 @@ static void now_layout(void)
 static void build_now(void)
 {
     page_begin("NOW PLAYING");
+    s_lyrics_transition = false;
     /* This page is a fixed layout; leaving it scrollable made accidental
      * vertical drags re-render the whole 460px page.  With the nav hidden the
      * page is 64 px taller, so nudge the fixed composition down to keep it
@@ -5401,6 +5746,7 @@ static void build_now(void)
     ui.np_cover = lv_obj_create(ui.page);
     lv_obj_set_size(ui.np_cover, COVER_SIZE, COVER_SIZE);
     lv_obj_align(ui.np_cover, LV_ALIGN_TOP_MID, 0, 0);
+    s_cover_home_x = lv_obj_get_x(ui.np_cover);
     panel_style(ui.np_cover, C_ACCENT, 28);
     lv_obj_set_style_bg_grad_dir(ui.np_cover, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_grad_color(ui.np_cover, col(0x5B3A8E), 0);
@@ -5444,7 +5790,10 @@ static void build_now(void)
     lv_obj_set_pos(ui.np_format, 8, 8);
 
     if (!ui.has_lyrics) ui.lyrics_page = false;
-    if (ui.lyrics_page) build_lyrics_panel();
+    if (ui.lyrics_page) {
+        build_lyrics_panel();
+        lv_obj_add_flag(ui.np_cover, LV_OBJ_FLAG_HIDDEN);
+    }
 
     ui.np_title = mk_label(ui.page, "Nothing playing", F_NOW_CN, C_TEXT);
     lv_obj_set_width(ui.np_title, 330);
@@ -5604,7 +5953,70 @@ static void build_now(void)
     ui.np_lyrics_label = mk_label(ui.np_lyrics_btn, "词", F_NOW_CN, C_TEXT);
     lv_obj_center(ui.np_lyrics_label);
 
+    lv_obj_add_event_cb(ui.page, now_page_gesture_cb, LV_EVENT_GESTURE,
+                        NULL);
+    lv_obj_remove_flag(ui.page, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    if (ui.np_slider) {
+        lv_obj_remove_flag(ui.np_slider, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    }
+    if (ui.np_controls) {
+        lv_obj_remove_flag(ui.np_controls, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    }
+    if (ui.np_fav_btn) {
+        lv_obj_remove_flag(ui.np_fav_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    }
+    if (ui.np_lyrics_btn) {
+        lv_obj_remove_flag(ui.np_lyrics_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    }
+
     update_now_static();
+}
+
+static void now_page_gesture_cb(lv_event_t *event)
+{
+    if (ui.lyrics_page) return;
+
+    lv_obj_t *target = lv_event_get_target(event);
+    if (target == ui.np_slider || target == ui.np_fav_btn ||
+        target == ui.np_lyrics_btn) {
+        return;
+    }
+    if (ui.np_controls && lv_obj_get_parent(target) == ui.np_controls) return;
+    if (ui.np_fav_btn && lv_obj_get_parent(target) == ui.np_fav_btn) return;
+    if (ui.np_lyrics_btn &&
+        lv_obj_get_parent(target) == ui.np_lyrics_btn) {
+        return;
+    }
+
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (dir == LV_DIR_RIGHT) {
+        /* finger moves left -> right */
+        queue_overlay_build();
+    } else if (dir == LV_DIR_LEFT && ui.has_lyrics) {
+        /* finger moves right -> left */
+        lyrics_enter();
+    }
+}
+
+static void lyrics_gesture_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!ui.lyrics_page) return;
+
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (dir == LV_DIR_RIGHT) {
+        /* finger moves left -> right */
+        lyrics_exit();
+    }
+}
+
+static void queue_gesture_cb(lv_event_t *event)
+{
+    (void)event;
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (dir == LV_DIR_LEFT) {
+        queue_overlay_close();
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -6054,8 +6466,11 @@ static void brightness_cb(lv_event_t *event)
     lv_obj_t *slider = lv_event_get_target(event);
     int value = lv_slider_get_value(slider);
     ui.brightness = value;
-    if (ui.panel) {
-        (void)esp_lcd_panel_co5300_set_brightness(ui.panel, value);
+    if (ui.screen_dimmed) {
+        screen_dim_cancel();
+    } else {
+        ui.fade_active = false;
+        screen_set_brightness(value);
     }
 }
 
@@ -6434,13 +6849,13 @@ static void build_settings_storage(void)
              (unsigned long long)cache_size);
 }
 
-static const int s_cal_target_x[4] = {70, 390, 390, 70};
-static const int s_cal_target_y[4] = {70, 70, 390, 390};
+static const int s_cal_target_x[9] = {70, 230, 390, 70, 230, 390, 70, 230, 390};
+static const int s_cal_target_y[9] = {70, 70, 70, 230, 230, 230, 390, 390, 390};
 static lv_obj_t *s_cal_overlay;
 static lv_obj_t *s_cal_target;
 static lv_obj_t *s_cal_instruction;
 static int s_cal_step;
-static uint16_t s_cal_raw[4][2];
+static uint16_t s_cal_raw[9][2];
 
 static void touch_cal_close(bool rebuild)
 {
@@ -6463,12 +6878,12 @@ static void touch_cal_cancel_cb(lv_event_t *event)
 static void touch_cal_update_target(void)
 {
     if (!s_cal_target || !s_cal_instruction || s_cal_step < 0 ||
-        s_cal_step >= 4) {
+        s_cal_step >= 9) {
         return;
     }
     lv_obj_set_pos(s_cal_target, s_cal_target_x[s_cal_step] - 22,
                    s_cal_target_y[s_cal_step] - 22);
-    lv_label_set_text_fmt(s_cal_instruction, "Tap target %d / 4",
+    lv_label_set_text_fmt(s_cal_instruction, "Tap target %d / 9",
                           s_cal_step + 1);
 }
 
@@ -6483,43 +6898,131 @@ static void touch_cal_fail(const char *reason)
     touch_cal_update_target();
 }
 
+/* Gauss-Jordan solve for a 6x6 normal-equation matrix with two RHS. */
+static bool solve6(double a[6][6], double bx[6], double by[6],
+                   double ox[6], double oy[6])
+{
+    for (int i = 0; i < 6; i++) {
+        int pivot = i;
+        for (int r = i + 1; r < 6; r++) {
+            if (fabs(a[r][i]) > fabs(a[pivot][i])) pivot = r;
+        }
+        if (fabs(a[pivot][i]) < 1e-12) return false;
+        if (pivot != i) {
+            for (int c = 0; c < 6; c++) {
+                const double t = a[i][c];
+                a[i][c] = a[pivot][c];
+                a[pivot][c] = t;
+            }
+            const double tx = bx[i]; bx[i] = bx[pivot]; bx[pivot] = tx;
+            const double ty = by[i]; by[i] = by[pivot]; by[pivot] = ty;
+        }
+        const double div = a[i][i];
+        for (int c = i; c < 6; c++) a[i][c] /= div;
+        bx[i] /= div;
+        by[i] /= div;
+
+        for (int r = 0; r < 6; r++) {
+            if (r == i) continue;
+            const double f = a[r][i];
+            if (f == 0.0) continue;
+            for (int c = i; c < 6; c++) a[r][c] -= f * a[i][c];
+            bx[r] -= f * bx[i];
+            by[r] -= f * by[i];
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        ox[i] = bx[i];
+        oy[i] = by[i];
+    }
+    return true;
+}
+
+/* 9-point least-squares quadratic fit in normalized raw coordinates:
+ *   u = (raw_x-230)/160, v = (raw_y-230)/160
+ *   sx = c0 + c1*u + c2*v + c3*u*u + c4*u*v + c5*v*v
+ */
+static bool touch_cal_fit(const uint16_t raw[9][2],
+                          pod_touch_calibration_t *out, float *rms_out)
+{
+    double ata[6][6] = {{0}};
+    double atx[6] = {0};
+    double aty[6] = {0};
+
+    for (int i = 0; i < 9; i++) {
+        const double u = ((double)raw[i][0] - 230.0) / 160.0;
+        const double v = ((double)raw[i][1] - 230.0) / 160.0;
+        const double t[6] = {1.0, u, v, u * u, u * v, v * v};
+        for (int j = 0; j < 6; j++) {
+            for (int k = 0; k < 6; k++) ata[j][k] += t[j] * t[k];
+            atx[j] += t[j] * (double)s_cal_target_x[i];
+            aty[j] += t[j] * (double)s_cal_target_y[i];
+        }
+    }
+
+    double cx[6], cy[6];
+    if (!solve6(ata, atx, aty, cx, cy)) return false;
+
+    double err2 = 0.0;
+    for (int i = 0; i < 9; i++) {
+        const double u = ((double)raw[i][0] - 230.0) / 160.0;
+        const double v = ((double)raw[i][1] - 230.0) / 160.0;
+        const double t[6] = {1.0, u, v, u * u, u * v, v * v};
+        double fx = 0.0, fy = 0.0;
+        for (int j = 0; j < 6; j++) {
+            fx += cx[j] * t[j];
+            fy += cy[j] * t[j];
+        }
+        const double ex = fx - s_cal_target_x[i];
+        const double ey = fy - s_cal_target_y[i];
+        err2 += ex * ex + ey * ey;
+    }
+    const double rms = sqrt(err2 / 18.0);
+    if (!isfinite(rms) || rms > 12.0) {
+        if (rms_out) *rms_out = (float)rms;
+        return false;
+    }
+
+    out->valid = true;
+    for (int i = 0; i < 6; i++) {
+        out->x_coef[i] = (float)cx[i];
+        out->y_coef[i] = (float)cy[i];
+    }
+    if (rms_out) *rms_out = (float)rms;
+    return true;
+}
+
 static void touch_cal_press_cb(lv_event_t *event)
 {
     (void)event;
     uint16_t rx = 0, ry = 0;
     if (!pod_display_get_last_raw_touch(&rx, &ry)) return;
-    if (s_cal_step < 0 || s_cal_step >= 4) return;
+    if (s_cal_step < 0 || s_cal_step >= 9) return;
 
     s_cal_raw[s_cal_step][0] = rx;
     s_cal_raw[s_cal_step][1] = ry;
     s_cal_step++;
-    if (s_cal_step < 4) {
+    if (s_cal_step < 9) {
         touch_cal_update_target();
         return;
     }
 
-    int32_t xl = ((int32_t)s_cal_raw[0][0] + s_cal_raw[3][0]) / 2;
-    int32_t xr = ((int32_t)s_cal_raw[1][0] + s_cal_raw[2][0]) / 2;
-    int32_t yt = ((int32_t)s_cal_raw[0][1] + s_cal_raw[1][1]) / 2;
-    int32_t yb = ((int32_t)s_cal_raw[2][1] + s_cal_raw[3][1]) / 2;
-    if (llabs(xr - xl) < 100 || llabs(yb - yt) < 100) {
-        touch_cal_fail("Touch span too small");
+    pod_touch_calibration_t cal = {0};
+    float rms = 0.0f;
+    if (!touch_cal_fit(s_cal_raw, &cal, &rms)) {
+        char reason[64];
+        snprintf(reason, sizeof(reason), "Fit error %.1f px", (double)rms);
+        touch_cal_fail(reason);
         return;
     }
-
-    pod_touch_calibration_t cal = {
-        .valid = true,
-        .x_scale = 320.0f / (float)(xr - xl),
-        .y_scale = 320.0f / (float)(yb - yt),
-    };
-    cal.x_offset = 70.0f - (float)xl * cal.x_scale;
-    cal.y_offset = 70.0f - (float)yt * cal.y_scale;
 
     esp_err_t err = pod_display_touch_calibration_set(&cal);
     if (err != ESP_OK) {
         touch_cal_fail("Calibration rejected");
         return;
     }
+    ESP_LOGI(TAG, "touch calibration: 9-point quadratic rms=%.2f px",
+             (double)rms);
     touch_cal_close(true);
 }
 
@@ -6575,7 +7078,7 @@ static void settings_touch_open_cb(lv_event_t *event)
 static void settings_touch_back_cb(lv_event_t *event)
 {
     (void)event;
-    ui.settings_page = 0;
+    ui.settings_page = 9;
     pod_ui_rebuild();
 }
 
@@ -6607,8 +7110,8 @@ static void build_settings_touch(void)
     lv_obj_t *t = mk_label(card, "Touch compensation", F_BODY, C_TEXT);
     lv_obj_set_pos(t, 16, 12);
     lv_obj_t *d = mk_label(card,
-                           "Map raw CST820 coordinates to the 460x460 screen.\n"
-                           "Calibration is saved in NVS.",
+                           "9-point quadratic fit in normalized raw space.\n"
+                           "Compensates scale, rotation and edge bow.",
                            F_MICRO, C_MUTED);
     lv_obj_set_width(d, 380);
     lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
@@ -6617,8 +7120,9 @@ static void build_settings_touch(void)
     char line[128];
     if (cal.valid) {
         snprintf(line, sizeof(line),
-                 "X: %.4f * raw %+.2f     Y: %.4f * raw %+.2f",
-                 cal.x_scale, cal.x_offset, cal.y_scale, cal.y_offset);
+                 "9-point quadratic: X %+.2f %+.3f %+.3f  Y %+.2f %+.3f %+.3f",
+                 cal.x_coef[0], cal.x_coef[1], cal.x_coef[2],
+                 cal.y_coef[0], cal.y_coef[1], cal.y_coef[2]);
     } else {
         snprintf(line, sizeof(line), "Default mapping (no calibration saved)");
     }
@@ -6676,6 +7180,39 @@ static void dac2_enable_cb(lv_event_t *event)
     pod_dac2_set_enabled(ui.dac2_enabled);
 }
 
+static void dac2_mode_select(bool touch)
+{
+    ui.dac2_touch = touch;
+    pod_dac2_set_mode(touch ? POD_DAC2_MODE_TOUCH : POD_DAC2_MODE_BASS);
+    settings_save();
+    pod_ui_rebuild();
+}
+
+static void dac2_touch_mode_cb(lv_event_t *event)
+{
+    (void)event;
+    dac2_mode_select(true);
+}
+
+static void dac2_bass_mode_cb(lv_event_t *event)
+{
+    (void)event;
+    dac2_mode_select(false);
+}
+
+static lv_obj_t *dac2_mode_button(lv_obj_t *parent, const char *text, int x,
+                                  bool active, lv_event_cb_t cb)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, 182, 44);
+    lv_obj_set_pos(btn, x, 38);
+    button_style(btn, active ? C_ACCENT : C_SURFACE2, 12);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = mk_label(btn, text, F_SMALL, active ? C_BG : C_TEXT);
+    lv_obj_center(label);
+    return btn;
+}
+
 static void dac2_filter_cb(lv_event_t *event)
 {
     lv_obj_t *sw = lv_event_get_target(event);
@@ -6709,7 +7246,9 @@ static void dac2_gain_cb(lv_event_t *event)
 
 static void build_settings_dac2(void)
 {
-    page_begin("DAC2 BASS");
+    page_begin("DAC2 / HAPTIC");
+    dac2_cutoff_value = NULL;
+    dac2_gain_value = NULL;
 
     lv_obj_t *back = lv_button_create(ui.page);
     lv_obj_set_size(back, 96, 38);
@@ -6719,97 +7258,911 @@ static void build_settings_dac2(void)
     lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
     lv_obj_center(bl);
 
-    lv_obj_t *enable = settings_switch("DAC2 bass output", 44,
-                                       ui.dac2_enabled);
+    lv_obj_t *enable = settings_switch("DAC2 output", 44, ui.dac2_enabled);
     lv_obj_add_event_cb(enable, dac2_enable_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    lv_obj_t *filter = settings_switch("Low-pass IIR", 104,
-                                       ui.bass_filter);
-    lv_obj_add_event_cb(filter, dac2_filter_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_t *mode_card = lv_obj_create(ui.page);
+    lv_obj_set_size(mode_card, 412, 96);
+    lv_obj_set_pos(mode_card, 16, 110);
+    card_style(mode_card, C_SURFACE, 14);
+    lv_obj_t *mode_cap = mk_label(mode_card, "FEEDBACK MODE", F_MICRO, C_MUTED);
+    lv_obj_set_pos(mode_cap, 16, 10);
+    dac2_mode_button(mode_card, "TOUCH", 16, ui.dac2_touch,
+                     dac2_touch_mode_cb);
+    dac2_mode_button(mode_card, "BASS", 214, !ui.dac2_touch,
+                     dac2_bass_mode_cb);
 
-    lv_obj_t *cut_slider = settings_slider("LOW-PASS CUTOFF", 168, 50, 500,
-                                           ui.bass_cutoff_hz,
-                                           dac2_cutoff_cb);
-    lv_obj_t *cut_card = lv_obj_get_parent(cut_slider);
-    dac2_cutoff_value = mk_label(cut_card, "", F_SMALL, C_ACCENT);
-    lv_obj_align(dac2_cutoff_value, LV_ALIGN_TOP_RIGHT, -16, 8);
-    char cutoff_buf[24];
-    snprintf(cutoff_buf, sizeof(cutoff_buf), "%d Hz", ui.bass_cutoff_hz);
-    lv_label_set_text(dac2_cutoff_value, cutoff_buf);
+    if (!ui.dac2_touch) {
+        lv_obj_t *warn = lv_obj_create(ui.page);
+        lv_obj_set_size(warn, 412, 58);
+        lv_obj_set_pos(warn, 16, 214);
+        card_style(warn, C_SURFACE, 12);
+        lv_obj_set_style_border_color(warn, col(C_ACCENT), 0);
+        lv_obj_set_style_border_width(warn, 1, 0);
 
-    lv_obj_t *gain_slider = settings_slider("BASS GAIN", 272, -24, 24,
-                                            ui.bass_gain_db, dac2_gain_cb);
-    lv_obj_t *gain_card = lv_obj_get_parent(gain_slider);
-    dac2_gain_value = mk_label(gain_card, "", F_SMALL, C_ACCENT);
-    lv_obj_align(dac2_gain_value, LV_ALIGN_TOP_RIGHT, -16, 8);
-    char gain_buf[24];
-    snprintf(gain_buf, sizeof(gain_buf), "%+d dB", ui.bass_gain_db);
-    lv_label_set_text(dac2_gain_value, gain_buf);
+        lv_obj_t *warn_icon = mk_label(warn, LV_SYMBOL_WARNING, F_BODY,
+                                       C_ACCENT);
+        lv_obj_set_pos(warn_icon, 14, 16);
+
+        lv_obj_t *warn_text = mk_label(
+            warn,
+            "Bass feedback runs the shaker with the music and reduces "
+            "battery life.",
+            F_SMALL_CN, C_ACCENT);
+        lv_obj_set_width(warn_text, 340);
+        lv_label_set_long_mode(warn_text, LV_LABEL_LONG_WRAP);
+        lv_obj_set_pos(warn_text, 46, 8);
+
+        lv_obj_t *filter = settings_switch("Low-pass filter", 284,
+                                           ui.bass_filter);
+        lv_obj_add_event_cb(filter, dac2_filter_cb, LV_EVENT_VALUE_CHANGED,
+                            NULL);
+
+        lv_obj_t *cut_slider = settings_slider("LOW-PASS CUTOFF", 348, 50, 500,
+                                               ui.bass_cutoff_hz,
+                                               dac2_cutoff_cb);
+        lv_obj_t *cut_card = lv_obj_get_parent(cut_slider);
+        dac2_cutoff_value = mk_label(cut_card, "", F_SMALL, C_ACCENT);
+        lv_obj_align(dac2_cutoff_value, LV_ALIGN_TOP_RIGHT, -16, 8);
+        char cutoff_buf[24];
+        snprintf(cutoff_buf, sizeof(cutoff_buf), "%d Hz", ui.bass_cutoff_hz);
+        lv_label_set_text(dac2_cutoff_value, cutoff_buf);
+
+        lv_obj_t *gain_slider = settings_slider("BASS GAIN", 452, -24, 24,
+                                                ui.bass_gain_db, dac2_gain_cb);
+        lv_obj_t *gain_card = lv_obj_get_parent(gain_slider);
+        dac2_gain_value = mk_label(gain_card, "", F_SMALL, C_ACCENT);
+        lv_obj_align(dac2_gain_value, LV_ALIGN_TOP_RIGHT, -16, 8);
+        char gain_buf[24];
+        snprintf(gain_buf, sizeof(gain_buf), "%+d dB", ui.bass_gain_db);
+        lv_label_set_text(dac2_gain_value, gain_buf);
+
+        lv_obj_t *hint = mk_label(ui.page,
+                                  "Bass feedback: stereo PCM is averaged to "
+                                  "mono, low-pass filtered, gain-adjusted and "
+                                  "sent to DAC2 (DIN 42, BCK 44, LRCK 43).",
+                                  F_SMALL_CN, C_MUTED);
+        lv_obj_set_width(hint, 412);
+        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+        lv_obj_set_pos(hint, 16, 556);
+    } else {
+        lv_obj_t *hint = mk_label(ui.page,
+                                  "Touch feedback: a short click on touch down, "
+                                  "plus encoder-like ticks while a list scrolls. "
+                                  "Music bass is muted in this mode.",
+                                  F_SMALL_CN, C_MUTED);
+        lv_obj_set_width(hint, 412);
+        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+        lv_obj_set_pos(hint, 16, 214);
+    }
+}
+
+static lv_obj_t *exp_clock_status;
+
+static void settings_experimental_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 4;
+    pod_ui_rebuild();
+}
+
+static void settings_experimental_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 8;
+    pod_ui_rebuild();
+}
+
+static void experimental_clock_status_update(void)
+{
+    if (!exp_clock_status) return;
+    int active = pod_display_spi_clock_mhz();
+    int selected = ui.display_80mhz ? 80 : 40;
+    char buf[128];
+    if (selected == active) {
+        snprintf(buf, sizeof(buf), "Active: %d MHz. Restart to apply a change.",
+                 active);
+        lv_obj_set_style_text_color(exp_clock_status, col(C_MUTED), 0);
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "Selected: %d MHz. Active: %d MHz. Restart to apply.",
+                 selected, active);
+        lv_obj_set_style_text_color(exp_clock_status, col(C_ACCENT), 0);
+    }
+    lv_label_set_text(exp_clock_status, buf);
+}
+
+static void display_80mhz_cb(lv_event_t *event)
+{
+    lv_obj_t *sw = lv_event_get_target(event);
+    ui.display_80mhz = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    settings_save();
+    experimental_clock_status_update();
+    ESP_LOGI(TAG, "display QSPI clock selection: %d MHz (active %d MHz)",
+             ui.display_80mhz ? 80 : 40, pod_display_spi_clock_mhz());
+}
+
+static void experimental_restart_cb(lv_event_t *event)
+{
+    (void)event;
+    settings_save();
+    ESP_LOGI(TAG, "restarting to apply display QSPI clock");
+    esp_restart();
+}
+
+static void build_settings_experimental(void)
+{
+    page_begin("EXPERIMENTAL");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_experimental_back_cb,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    lv_obj_t *fast = settings_switch("Display 80 MHz QSPI", 44,
+                                     ui.display_80mhz);
+    lv_obj_add_event_cb(fast, display_80mhz_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    exp_clock_status = mk_label(ui.page, "", F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(exp_clock_status, 412);
+    lv_label_set_long_mode(exp_clock_status, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(exp_clock_status, 16, 112);
+    experimental_clock_status_update();
+
+    (void)settings_action("Restart required",
+                          "The panel IO clock is fixed at boot; restart to "
+                          "apply the selection",
+                          166, "RESTART", experimental_restart_cb);
 
     lv_obj_t *hint = mk_label(ui.page,
-                              "DAC2: DIN 42, BCK 44, LRCK 43 (left channel).\n"
-                              "LPF 50-500 Hz. Stereo PCM is averaged to mono, "
-                              "scaled to 16-bit, filtered and gain-adjusted "
-                              "on core 1.",
+                              "CO5300 QSPI pixel clock. 80 MHz doubles the "
+                              "pixel bandwidth of the 460 x 460 RGB888 panel "
+                              "and shortens flush time; 40 MHz is the safe "
+                              "default. If the screen shows corruption at "
+                              "80 MHz, select 40 MHz and restart.",
                               F_SMALL_CN, C_MUTED);
     lv_obj_set_width(hint, 412);
     lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(hint, 16, 382);
+    lv_obj_set_pos(hint, 16, 268);
+}
+
+static lv_obj_t *sideload_status_label;
+static volatile bool s_sideload_busy;
+static volatile bool s_sideload_done;
+static volatile int s_sideload_pct;
+static char s_sideload_path[512];
+static char s_sideload_error[64];
+
+static void sideload_progress_cb(int percent, void *ctx)
+{
+    (void)ctx;
+    s_sideload_pct = percent;
+}
+
+static void sideload_worker(void *arg)
+{
+    (void)arg;
+    esp_err_t err = pod_sideload_install(s_sideload_path, sideload_progress_cb,
+                                         NULL);
+    if (err != ESP_OK) {
+        snprintf(s_sideload_error, sizeof(s_sideload_error), "%s",
+                 esp_err_to_name(err));
+    }
+    s_sideload_busy = false;
+    s_sideload_done = true;
+    vTaskDelete(NULL);
+}
+
+static void sideload_install_start(const char *path)
+{
+    if (s_sideload_busy || !path || !path[0]) return;
+
+    snprintf(s_sideload_path, sizeof(s_sideload_path), "%s", path);
+    s_sideload_error[0] = '\0';
+    s_sideload_pct = 0;
+    s_sideload_done = false;
+    s_sideload_busy = true;
+
+    ui.sideload_pick = false;
+    ui.tab = 4;
+    ui.settings_page = 5;
+    set_tab_visual(4);
+    pod_ui_rebuild();
+
+    if (xTaskCreatePinnedToCore(sideload_worker, "sideload", 8192, NULL, 4,
+                                NULL, 1) != pdPASS) {
+        s_sideload_busy = false;
+        s_sideload_done = true;
+        snprintf(s_sideload_error, sizeof(s_sideload_error), "task create failed");
+    }
+}
+
+static void settings_sideload_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 5;
+    pod_ui_rebuild();
+}
+
+static void settings_sideload_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 9;
+    pod_ui_rebuild();
+}
+
+static void settings_sideload_reboot_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 6;
+    pod_ui_rebuild();
+}
+
+static void settings_reboot_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 5;
+    pod_ui_rebuild();
+}
+
+static void sideload_boot_once_cb(lv_event_t *event)
+{
+    (void)event;
+    pod_sideload_reboot(false);
+}
+
+static void sideload_boot_persist_cb(lv_event_t *event)
+{
+    (void)event;
+    pod_sideload_reboot(true);
+}
+
+static void settings_sideload_choose_cb(lv_event_t *event)
+{
+    (void)event;
+    if (s_sideload_busy) return;
+    ui.sideload_pick = true;
+    ui.tab = 2;
+    ui.files_root = false;
+    ui.library_add_mode = false;
+    snprintf(ui.files_cwd, sizeof(ui.files_cwd), "%s", "/sdcard");
+    set_tab_visual(2);
+    pod_ui_rebuild();
+}
+
+static void settings_sideload_usb_cb(lv_event_t *event)
+{
+    (void)event;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("GODVISION", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, "c001", 128);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+
+    if (err != ESP_OK) {
+        snprintf(s_sideload_error, sizeof(s_sideload_error),
+                 "NVS write failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "GODVISION/c001 write failed: %s",
+                 esp_err_to_name(err));
+        pod_ui_rebuild();
+        return;
+    }
+
+    s_sideload_error[0] = '\0';
+    ESP_LOGI(TAG, "GODVISION/c001=128; rebooting to sideload USB mode");
+    pod_sideload_reboot(false);
+}
+
+static void build_settings_sideload(void)
+{
+    page_begin("SIDELOAD APP");
+    sideload_status_label = NULL;
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_sideload_back_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    pod_sideload_info_t info;
+    (void)pod_sideload_info(&info);
+    bool usb_mode = info.valid &&
+                    strcmp(info.project, "PROJECT_N7_IDF") == 0;
+
+    lv_obj_t *card = lv_obj_create(ui.page);
+    lv_obj_set_size(card, 412, 148);
+    lv_obj_set_pos(card, 16, 44);
+    card_style(card, C_SURFACE, 14);
+
+    lv_obj_t *cap = mk_label(card, "APP SLOT  /  app (ota_0)", F_MICRO,
+                             C_MUTED);
+    lv_obj_set_pos(cap, 16, 10);
+
+    if (info.valid) {
+        lv_obj_t *name = mk_label(card,
+                                  info.project[0] ? info.project
+                                                  : "Sideload app",
+                                  F_BODY_CN, C_TEXT);
+        lv_obj_set_pos(name, 16, 32);
+
+        char ver[96];
+        snprintf(ver, sizeof(ver), "%s%s%s",
+                 info.version[0] ? info.version : "no version",
+                 info.idf_ver[0] ? "  /  " : "",
+                 info.idf_ver[0] ? info.idf_ver : "");
+        lv_obj_t *vl = mk_label(card, ver, F_SMALL, C_ACCENT);
+        lv_obj_set_pos(vl, 16, 58);
+
+        char when[64];
+        snprintf(when, sizeof(when), "%s %s  /  %u KB slot",
+                 info.date[0] ? info.date : "-",
+                 info.time[0] ? info.time : "",
+                 (unsigned)(info.slot_size / 1024));
+        lv_obj_t *wl = mk_label(card, when, F_MICRO, C_MUTED);
+        lv_obj_set_pos(wl, 16, 84);
+    } else {
+        lv_obj_t *bad = mk_label(card, "No valid app image", F_BODY,
+                                 C_ACCENT);
+        lv_obj_set_pos(bad, 16, 36);
+        lv_obj_t *why = mk_label(card,
+                                 "Choose a .bin file below to install one.",
+                                 F_SMALL, C_MUTED);
+        lv_obj_set_pos(why, 16, 66);
+    }
+
+    sideload_status_label = mk_label(card, "", F_SMALL_CN, C_MUTED);
+    lv_obj_set_pos(sideload_status_label, 16, 112);
+    if (s_sideload_busy) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "Writing... %d%%", s_sideload_pct);
+        lv_label_set_text(sideload_status_label, buf);
+        lv_obj_set_style_text_color(sideload_status_label, col(C_ACCENT), 0);
+    } else if (s_sideload_error[0]) {
+        lv_label_set_text(sideload_status_label, s_sideload_error);
+        lv_obj_set_style_text_color(sideload_status_label, col(C_ACCENT), 0);
+    } else if (info.valid) {
+        lv_label_set_text(sideload_status_label, "Image is valid.");
+        lv_obj_set_style_text_color(sideload_status_label, col(C_GREEN), 0);
+    }
+
+    int y = 204;
+    if (!s_sideload_busy) {
+        if (info.valid) {
+            (void)settings_action("Reboot to sideload",
+                                  "Restart into the app slot", y, "REBOOT",
+                                  settings_sideload_reboot_cb);
+            y += 86;
+        }
+        if (usb_mode) {
+            (void)settings_action(
+                "USB drive mode",
+                "Set GODVISION/c001=128 and restart into this app",
+                y, "BOOT", settings_sideload_usb_cb);
+            y += 86;
+        }
+        (void)settings_action("Install app image",
+                              "Select a .bin file from the SD card", y,
+                              "CHOOSE", settings_sideload_choose_cb);
+        y += 86;
+    }
+
+    lv_obj_t *hint = mk_label(
+        ui.page,
+        s_sideload_busy
+            ? "Writing the image. Do not power off the device."
+            : "The file is checked for a valid app descriptor and checksum "
+              "before it is written to the app slot.",
+        F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, y + 4);
+}
+
+static void build_settings_reboot_mode(void)
+{
+    page_begin("REBOOT MODE");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_reboot_back_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    pod_sideload_info_t info;
+    (void)pod_sideload_info(&info);
+    char line[160];
+    snprintf(line, sizeof(line), "Sideload app: %s  %s",
+             info.valid && info.project[0] ? info.project : "app (ota_0)",
+             info.valid && info.version[0] ? info.version : "");
+    lv_obj_t *what = mk_label(ui.page, line, F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(what, 412);
+    lv_label_set_long_mode(what, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(what, 16, 46);
+
+    (void)settings_action(
+        "This reboot only",
+        "Boot once; the next reset returns to factory",
+        96, "BOOT", sideload_boot_once_cb);
+    (void)settings_action(
+        "Until power off",
+        "Keep booting this slot until power is removed",
+        190, "BOOT", sideload_boot_persist_cb);
+
+    lv_obj_t *hint = mk_label(
+        ui.page,
+        "The bootloader reads the RTC command once and, in one-shot mode, "
+        "clears it immediately.  In persistent mode the command survives "
+        "esp_restart() but is lost when the RTC domain loses power.",
+        F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 292);
+}
+
+static lv_obj_t *lyrics_offset_value;
+
+static void settings_playback_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 7;
+    pod_ui_rebuild();
+}
+
+static void settings_playback_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 0;
+    pod_ui_rebuild();
+}
+
+static void lyrics_offset_cb(lv_event_t *event)
+{
+    lv_obj_t *slider = lv_event_get_target(event);
+    ui.lyrics_offset_ms = lv_slider_get_value(slider);
+    if (lyrics_offset_value) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%+d ms", ui.lyrics_offset_ms);
+        lv_label_set_text(lyrics_offset_value, buf);
+    }
+}
+
+static void build_settings_playback(void)
+{
+    page_begin("PLAYBACK");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_playback_back_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    lv_obj_t *gapless = settings_switch("Gapless playback", 44, ui.gapless);
+    lv_obj_add_event_cb(gapless, gapless_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    settings_autosave(104);
+    lv_obj_t *song_stats = settings_switch("Song play counts", 164,
+                                           ui.song_stats_enabled);
+    lv_obj_add_event_cb(song_stats, song_stats_cb, LV_EVENT_VALUE_CHANGED,
+                        NULL);
+    lv_obj_t *file_sort = settings_switch("Sort files A-Z", 224,
+                                          ui.file_sort);
+    lv_obj_add_event_cb(file_sort, file_sort_cb, LV_EVENT_VALUE_CHANGED,
+                        NULL);
+
+    lv_obj_t *offset = settings_slider("LYRICS OFFSET", 284, -2000, 2000,
+                                       ui.lyrics_offset_ms, lyrics_offset_cb);
+    lv_obj_t *offset_card = lv_obj_get_parent(offset);
+    lyrics_offset_value = mk_label(offset_card, "", F_SMALL, C_ACCENT);
+    lv_obj_align(lyrics_offset_value, LV_ALIGN_TOP_RIGHT, -16, 8);
+    char off_buf[24];
+    snprintf(off_buf, sizeof(off_buf), "%+d ms", ui.lyrics_offset_ms);
+    lv_label_set_text(lyrics_offset_value, off_buf);
+
+    lv_obj_t *hint = mk_label(ui.page,
+                              "Positive values show lyrics later; negative "
+                              "values show them earlier.",
+                              F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 392);
+}
+
+static void settings_display_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 8;
+    pod_ui_rebuild();
+}
+
+static void settings_display_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 0;
+    pod_ui_rebuild();
+}
+
+static void build_settings_display(void)
+{
+    page_begin("DISPLAY");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_display_back_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    settings_auto_off(44);
+    (void)settings_action("Experimental options",
+                          "Panel QSPI clock and other experiments",
+                          104, "OPEN", settings_experimental_open_cb);
+    (void)settings_action("Font",
+                          "Install a packed font partition",
+                          190, "OPEN", settings_font_open_cb);
+
+    lv_obj_t *hint = mk_label(ui.page,
+                              "Brightness is adjusted on the main Settings "
+                              "page.",
+                              F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 290);
+}
+
+static void settings_system_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 9;
+    pod_ui_rebuild();
+}
+
+static void settings_system_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 0;
+    pod_ui_rebuild();
+}
+
+static void language_cb(lv_event_t *event)
+{
+    (void)event;
+    pod_ui_set_language(ui.language ? 0 : 1);
+}
+
+static void build_settings_system(void)
+{
+    page_begin("SYSTEM");
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_system_back_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    (void)settings_action("Touch calibration",
+                          "Compensate raw CST820 coordinates", 44, "OPEN",
+                          settings_touch_open_cb);
+    (void)settings_action("Sideload app",
+                          "Inspect, install or boot the second app slot", 130,
+                          "OPEN", settings_sideload_open_cb);
+    (void)settings_action("Language",
+                          ui.language ? "中文" : "English", 216, "SWITCH",
+                          language_cb);
+
+    lv_obj_t *hint = mk_label(ui.page,
+                              "Storage usage, formatting and playback-data "
+                              "save are under Storage.",
+                              F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 304);
+}
+
+static lv_obj_t *font_status_label;
+static lv_obj_t *s_font_progress_screen;
+static lv_obj_t *s_font_progress_bar;
+static lv_obj_t *s_font_progress_label;
+static volatile bool s_font_busy;
+static volatile bool s_font_done;
+static volatile int s_font_pct;
+static char s_font_path[512];
+static char s_font_error[64];
+
+static void font_progress_cb(int percent, void *ctx)
+{
+    (void)ctx;
+    s_font_pct = percent;
+}
+
+static void font_progress_timer_cb(lv_timer_t *timer)
+{
+    if (s_font_progress_bar) {
+        lv_bar_set_value(s_font_progress_bar, s_font_pct, LV_ANIM_OFF);
+    }
+    if (s_font_progress_label) {
+        lv_label_set_text_fmt(s_font_progress_label, "%d%%", s_font_pct);
+    }
+
+    if (!s_font_busy && s_font_error[0]) {
+        lv_timer_del(timer);
+        if (s_font_progress_screen) {
+            lv_screen_load(ui.screen);
+            lv_obj_del(s_font_progress_screen);
+        }
+        s_font_progress_screen = NULL;
+        s_font_progress_bar = NULL;
+        s_font_progress_label = NULL;
+        if (ui.timer) lv_timer_resume(ui.timer);
+        s_font_done = true;
+    }
+}
+
+static void font_progress_screen_show(void)
+{
+    /* The hidden normal screen must not be laid out/rendered while the font
+     * partition is being erased, so everything visible here uses LVGL's
+     * built-in Montserrat fonts only. */
+    lv_anim_del(NULL, NULL);
+    s_font_progress_screen = lv_obj_create(NULL);
+    lv_obj_remove_flag(s_font_progress_screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_font_progress_screen, col(C_BG), 0);
+    lv_obj_set_style_bg_opa(s_font_progress_screen, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = lv_label_create(s_font_progress_screen);
+    lv_label_set_text(title, "FONT UPDATE");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(title, col(C_TEXT), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 96);
+
+    s_font_progress_label = lv_label_create(s_font_progress_screen);
+    lv_label_set_text(s_font_progress_label, "0%");
+    lv_obj_set_style_text_font(s_font_progress_label,
+                               &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(s_font_progress_label, col(C_ACCENT), 0);
+    lv_obj_align(s_font_progress_label, LV_ALIGN_CENTER, 0, -18);
+
+    s_font_progress_bar = lv_bar_create(s_font_progress_screen);
+    lv_obj_set_size(s_font_progress_bar, 300, 12);
+    lv_obj_align(s_font_progress_bar, LV_ALIGN_CENTER, 0, 34);
+    lv_bar_set_range(s_font_progress_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_font_progress_bar, col(C_SURFACE2),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_font_progress_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_font_progress_bar, col(C_ACCENT),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_font_progress_bar, LV_OPA_COVER,
+                            LV_PART_INDICATOR);
+
+    lv_obj_t *hint = lv_label_create(s_font_progress_screen);
+    lv_label_set_text(hint, "Do not power off");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(hint, col(C_MUTED), 0);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -64);
+
+    lv_screen_load(s_font_progress_screen);
+    lv_timer_create(font_progress_timer_cb, 100, NULL);
+}
+
+static void font_worker(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_err_t err = pod_font_install_image(s_font_path, font_progress_cb, NULL);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "font image installed; restarting");
+        esp_restart();
+    }
+
+    /* Validation errors leave the old partition intact.  A write error may
+     * have erased it, so restart instead of rendering with half a font. */
+    if (err != ESP_ERR_INVALID_ARG && err != ESP_ERR_INVALID_SIZE &&
+        err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "font install failed (%s); restarting",
+                 esp_err_to_name(err));
+        esp_restart();
+    }
+
+    snprintf(s_font_error, sizeof(s_font_error), "%s", esp_err_to_name(err));
+    s_font_busy = false;
+    vTaskDelete(NULL);
+}
+
+static void font_install_start(const char *path)
+{
+    if (s_font_busy || !path || !path[0]) return;
+
+    snprintf(s_font_path, sizeof(s_font_path), "%s", path);
+    s_font_error[0] = '\0';
+    s_font_done = false;
+    s_font_busy = true;
+
+    ui.font_pick = false;
+    ui.tab = 4;
+    ui.settings_page = 10;
+    set_tab_visual(4);
+    pod_ui_rebuild();
+
+    /* Keep the hidden page untouched while the font partition changes. */
+    if (ui.timer) lv_timer_pause(ui.timer);
+    font_progress_screen_show();
+
+    if (xTaskCreatePinnedToCore(font_worker, "fontinstall", 8192, NULL, 4,
+                                NULL, 1) != pdPASS) {
+        s_font_busy = false;
+        snprintf(s_font_error, sizeof(s_font_error), "task create failed");
+    }
+}
+
+static void settings_font_open_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 10;
+    pod_ui_rebuild();
+}
+
+static void settings_font_back_cb(lv_event_t *event)
+{
+    (void)event;
+    ui.settings_page = 8;
+    pod_ui_rebuild();
+}
+
+static void settings_font_choose_cb(lv_event_t *event)
+{
+    (void)event;
+    if (s_font_busy) return;
+    ui.font_pick = true;
+    ui.tab = 2;
+    ui.files_root = false;
+    ui.library_add_mode = false;
+    snprintf(ui.files_cwd, sizeof(ui.files_cwd), "%s", "/sdcard");
+    set_tab_visual(2);
+    pod_ui_rebuild();
+}
+
+static void build_settings_font(void)
+{
+    page_begin("FONT");
+    font_status_label = NULL;
+
+    lv_obj_t *back = lv_button_create(ui.page);
+    lv_obj_set_size(back, 96, 38);
+    lv_obj_set_pos(back, 16, 0);
+    button_style(back, C_SURFACE, 12);
+    lv_obj_add_event_cb(back, settings_font_back_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *bl = mk_label(back, LV_SYMBOL_LEFT "  BACK", F_SMALL, C_TEXT);
+    lv_obj_center(bl);
+
+    lv_obj_t *card = lv_obj_create(ui.page);
+    lv_obj_set_size(card, 412, 128);
+    lv_obj_set_pos(card, 16, 44);
+    card_style(card, C_SURFACE, 14);
+
+    lv_obj_t *cap = mk_label(card, "FONT PARTITION", F_MICRO, C_MUTED);
+    lv_obj_set_pos(cap, 16, 10);
+
+    bool ready = pod_font_partition_ready();
+    lv_obj_t *state = mk_label(card, ready ? "Ready" : "Not available",
+                               F_BODY, ready ? C_GREEN : C_ACCENT);
+    lv_obj_set_pos(state, 16, 34);
+
+    char faces[64];
+    snprintf(faces, sizeof(faces), "16px %s   24px %s",
+             pod_font_load_font(16) ? "OK" : "missing",
+             pod_font_load_font(24) ? "OK" : "missing");
+    lv_obj_t *fl = mk_label(card, faces, F_SMALL, C_TEXT);
+    lv_obj_set_pos(fl, 16, 60);
+
+    char size_buf[48];
+    snprintf(size_buf, sizeof(size_buf), "%u KB partition",
+             (unsigned)(pod_font_partition_size() / 1024));
+    lv_obj_t *sl = mk_label(card, size_buf, F_MICRO, C_MUTED);
+    lv_obj_set_pos(sl, 16, 86);
+
+    font_status_label = mk_label(card, "", F_SMALL_CN, C_MUTED);
+    lv_obj_set_pos(font_status_label, 16, 108);
+    if (s_font_busy) {
+        lv_label_set_text(font_status_label, "Writing font... Do not power off.");
+        lv_obj_set_style_text_color(font_status_label, col(C_ACCENT), 0);
+    } else if (s_font_error[0]) {
+        lv_label_set_text(font_status_label, s_font_error);
+        lv_obj_set_style_text_color(font_status_label, col(C_ACCENT), 0);
+    }
+
+    if (!s_font_busy) {
+        (void)settings_action("Install font image",
+                              "Write a packed font partition from the SD card",
+                              190, "CHOOSE", settings_font_choose_cb);
+    }
+
+    lv_obj_t *hint = mk_label(
+        ui.page,
+        "Select the 8 MB font_partition.bin produced by "
+        "tools/pack_font_partition.py. The device restarts after writing.",
+        F_SMALL_CN, C_MUTED);
+    lv_obj_set_width(hint, 412);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(hint, 16, 292);
 }
 
 static void build_settings_main(void)
 {
     page_begin("SETTINGS");
     format_armed = false;
-    lv_obj_t *vol = settings_slider("VOLUME", 6, -60, 0, ui.volume_db, volume_cb);
+    lv_obj_t *vol = settings_slider("VOLUME", 6, -60, 0, ui.volume_db,
+                                    volume_cb);
     (void)vol;
-    settings_slider("BRIGHTNESS", 110, 10, 100, ui.brightness, brightness_cb);
-    lv_obj_t *gapless = settings_switch("Gapless playback", 214, ui.gapless);
-    lv_obj_add_event_cb(gapless, gapless_cb, LV_EVENT_VALUE_CHANGED, NULL);
-    settings_auto_off(276);
-    settings_autosave(340);
-    lv_obj_t *song_stats = settings_switch("Song play counts", 404,
-                                           ui.song_stats_enabled);
-    lv_obj_add_event_cb(song_stats, song_stats_cb, LV_EVENT_VALUE_CHANGED,
-                        NULL);
-    lv_obj_t *file_sort = settings_switch("Sort files A-Z", 468,
-                                          ui.file_sort);
-    lv_obj_add_event_cb(file_sort, file_sort_cb, LV_EVENT_VALUE_CHANGED,
-                        NULL);
+    settings_slider("BRIGHTNESS", 110, 10, 100, ui.brightness,
+                    brightness_cb);
 
-    (void)settings_action("DAC2 bass",
-                          "Mono bass shaker / LPF / gain",
-                          532, "OPEN", settings_dac2_open_cb);
-    (void)settings_action("Touch calibration",
-                          "Compensate raw CST820 coordinates",
-                          618, "OPEN", settings_touch_open_cb);
-    (void)settings_action("Storage usage",
-                          "SRAM / PSRAM / TF / LittleFS / NVS / .cache",
-                          704, "OPEN", settings_storage_open_cb);
-    format_status = settings_action("Internal storage", "Erase LittleFS user data",
-                                    790, "FORMAT", format_fs_cb);
-    save_status = settings_action("Playback data",
-                                  "Save play count, song stats and last track now",
-                                  876, "SAVE", save_data_cb);
+    (void)settings_action("Playback",
+                          "Gapless, auto-save, play counts, file sort, lyrics "
+                          "offset",
+                          214, "OPEN", settings_playback_open_cb);
+    (void)settings_action("Display",
+                          "Auto screen off, panel QSPI experiments",
+                          300, "OPEN", settings_display_open_cb);
+    (void)settings_action("DAC2 / haptic",
+                          "Touch feedback or bass shaker output",
+                          386, "OPEN", settings_dac2_open_cb);
+    (void)settings_action("Storage",
+                          "Usage, format and playback-data save",
+                          472, "OPEN", settings_storage_open_cb);
+    (void)settings_action("System",
+                          "Touch calibration and sideload app",
+                          558, "OPEN", settings_system_open_cb);
 
     lv_obj_t *about = lv_obj_create(ui.page);
     lv_obj_set_size(about, 412, 80);
-    lv_obj_set_pos(about, 16, 962);
+    lv_obj_set_pos(about, 16, 644);
     card_style(about, C_SURFACE, 14);
     lv_obj_t *t = mk_label(about, "POD NANO", F_BODY_CN, C_TEXT);
     lv_obj_set_pos(t, 16, 14);
-    lv_obj_t *s = mk_label(about, "ESP32-S3  /  CS43131  /  LVGL 9.4", F_MICRO, C_MUTED);
+    lv_obj_t *s = mk_label(about, "ESP32-S3  /  CS43131  /  LVGL 9.4",
+                           F_MICRO, C_MUTED);
     lv_obj_set_pos(s, 16, 42);
-    lv_obj_t *sd = mk_label(about, pod_storage_sd_ready() ? "microSD ready" : "microSD missing",
-                            F_MICRO, pod_storage_sd_ready() ? C_GREEN : C_ACCENT);
+    lv_obj_t *sd = mk_label(about,
+                            pod_storage_sd_ready() ? "microSD ready"
+                                                   : "microSD missing",
+                            F_MICRO,
+                            pod_storage_sd_ready() ? C_GREEN : C_ACCENT);
     lv_obj_align(sd, LV_ALIGN_RIGHT_MID, -16, 0);
 }
 
 static void build_settings(void)
 {
+    if (ui.settings_page != 5) sideload_status_label = NULL;
+    if (ui.settings_page != 10) font_status_label = NULL;
     if (ui.settings_page == 1) build_settings_storage();
     else if (ui.settings_page == 2) build_settings_touch();
     else if (ui.settings_page == 3) build_settings_dac2();
+    else if (ui.settings_page == 4) build_settings_experimental();
+    else if (ui.settings_page == 5) build_settings_sideload();
+    else if (ui.settings_page == 6) build_settings_reboot_mode();
+    else if (ui.settings_page == 7) build_settings_playback();
+    else if (ui.settings_page == 8) build_settings_display();
+    else if (ui.settings_page == 9) build_settings_system();
+    else if (ui.settings_page == 10) build_settings_font();
     else build_settings_main();
 }
 
@@ -6932,8 +8285,32 @@ static void ui_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
 
+    /* The font partition is being erased/written; do not let the UI timer
+     * touch cached glyph data until the operation finishes. */
+    if (s_font_busy) return;
+
     cover_retire_poll();
     apply_ready_metadata();
+
+    if (s_sideload_busy && ui.tab == 4 && ui.settings_page == 5 &&
+        sideload_status_label) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "Writing... %d%%", s_sideload_pct);
+        lv_label_set_text(sideload_status_label, buf);
+    }
+    if (s_sideload_done) {
+        s_sideload_done = false;
+        if (ui.tab == 4 && ui.settings_page == 5) {
+            pod_ui_rebuild();
+        }
+    }
+
+    if (s_font_done) {
+        s_font_done = false;
+        if (ui.tab == 4 && ui.settings_page == 10) {
+            pod_ui_rebuild();
+        }
+    }
 
     if (pod_audio_take_eos()) {
         size_t next_idx;
@@ -6951,9 +8328,17 @@ static void ui_timer_cb(lv_timer_t *timer)
         s_batt_next_us = now + 2000000;
         batt_update(false);
     }
-    if (!ui.screen_off && ui.auto_off_sec > 0 &&
-        now - ui.last_activity_us > (int64_t)ui.auto_off_sec * 1000000) {
-        screen_power(false);
+    if (!ui.screen_off && ui.auto_off_sec > 0) {
+        if (!ui.screen_dimmed) {
+            if (now - ui.last_activity_us >
+                (int64_t)ui.auto_off_sec * 1000000) {
+                screen_dim_begin();
+            }
+        } else if (ui.last_activity_us > ui.screen_dim_start_us) {
+            screen_dim_cancel();
+        } else if (now >= ui.screen_off_at_us) {
+            screen_power(false);
+        }
     }
     /* Interval-based autosave waits for the decoder to be idle; it never
      * writes LittleFS while a song is playing or paused. */
@@ -7029,11 +8414,18 @@ static void ui_timer_cb(lv_timer_t *timer)
         set_tab_visual(1);
         pod_ui_rebuild();
     }
+    if (s_pending_language >= 0) {
+        s_pending_language = -1;
+        pod_ui_rebuild();
+    }
     if (s_pending_lyrics_toggle) {
         s_pending_lyrics_toggle = false;
         if (ui.has_lyrics) {
-            ui.lyrics_page = !ui.lyrics_page;
-            pod_ui_rebuild();
+            if (ui.lyrics_page) {
+                lyrics_exit();
+            } else {
+                lyrics_enter();
+            }
         }
     }
     if (s_pending_repeat >= 0) {
@@ -7215,6 +8607,22 @@ void pod_ui_set_auto_off(int seconds)
     if (seconds < 0) seconds = 0;
     ui.auto_off_sec = seconds;
     ui.last_activity_us = esp_timer_get_time();
+    screen_dim_cancel();
+}
+
+void pod_ui_set_language(int language)
+{
+    if (language != 0 && language != 1) return;
+    ui.language = language;
+    pod_ui_i18n_set(ui.language ? pod_ui_tr_zh : pod_ui_tr_en);
+    settings_save();
+    /* May be called from the debug console task; rebuild in the LVGL task. */
+    s_pending_language = language;
+}
+
+int pod_ui_get_language(void)
+{
+    return ui.language;
 }
 
 void pod_ui_show_storage(void)
@@ -7352,7 +8760,7 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
      * init_cn_fonts() and doc/FONT_PARTITION.md. */
 
     ui.panel = panel;
-    ui.screen = lv_display_get_screen_active(display);
+    ui.screen = NULL;
     ui.tab = 0;
     ui.lib_root = true;
     ui.files_root = true;
@@ -7360,6 +8768,7 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     ui.nav_visible = false;
     ui.volume_db = -20;
     ui.brightness = 80;
+    ui.panel_brightness = 80;
     ui.auto_off_sec = 0;
     ui.autosave_min = 0;
     ui.gapless = true;
@@ -7376,6 +8785,8 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     ui.cover_bg2 = 0x151318;
     ui.last_activity_us = esp_timer_get_time();
     settings_load();
+    pod_dac2_set_mode(ui.dac2_touch ? POD_DAC2_MODE_TOUCH
+                                    : POD_DAC2_MODE_BASS);
     pod_dac2_set_enabled(ui.dac2_enabled);
     pod_dac2_set_filter(ui.bass_filter);
     pod_dac2_set_cutoff_hz((uint16_t)ui.bass_cutoff_hz);
@@ -7423,6 +8834,12 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
         ESP_LOGE(TAG, "metadata worker init failed");
     }
 
+    /* Build the UI on a hidden screen so main.c can keep the boot progress
+     * visible until it reaches 100%, then call pod_ui_activate(). */
+    ui.screen = lv_obj_create(NULL);
+    if (!ui.screen) {
+        return ESP_ERR_NO_MEM;
+    }
     lv_obj_clean(ui.screen);
     lv_obj_set_style_bg_color(ui.screen, col(C_BG), 0);
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, 0);
@@ -7453,6 +8870,9 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
     if (!ui.timer) {
         return ESP_ERR_NO_MEM;
     }
+    if (!lv_timer_create(screen_fade_timer_cb, 40, NULL)) {
+        return ESP_ERR_NO_MEM;
+    }
     lv_timer_create(boot_button_cb, 50, NULL);
     lv_timer_create(btn_button_cb, 50, NULL);
 
@@ -7472,6 +8892,13 @@ esp_err_t pod_ui_start(lv_display_t *display, esp_lcd_panel_handle_t panel)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return ESP_OK;
+}
+
+void pod_ui_activate(void)
+{
+    if (ui.screen) {
+        lv_screen_load(ui.screen);
+    }
 }
 
 

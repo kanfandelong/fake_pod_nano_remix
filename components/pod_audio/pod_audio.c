@@ -15,6 +15,7 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "espaudiocore.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -39,6 +40,161 @@ static bool s_meta_capture = true;
 static char s_path[512];
 static char s_error[96];
 static SemaphoreHandle_t s_lock;
+
+/* Playback clock derived from real DMA completions, not from the configured
+ * DMA size.  This keeps lyrics/position correct when the DMA buffer changes. */
+static volatile uint32_t s_pos_sent_base;
+static volatile uint32_t s_pos_rate;
+static volatile uint32_t s_pos_frame_bytes;
+static volatile int64_t s_pos_base_ms;
+static volatile int64_t s_pos_pause_ms;
+static volatile bool s_pos_armed;
+
+/* I2S DMA diagnostics.  Counters are updated from the decoder task and from
+ * the I2S DMA ISR; 32-bit wrapping arithmetic is fine for the queue depth. */
+#define POD_I2S_DMA_DESC_NUM  10
+#define POD_I2S_DMA_FRAME_NUM 256
+static volatile uint32_t s_i2s_written_bytes;
+static volatile uint32_t s_i2s_sent_bytes;
+static volatile uint32_t s_i2s_sent_base;
+static volatile uint32_t s_i2s_write_calls;
+static volatile uint32_t s_i2s_write_timeouts;
+static volatile uint32_t s_i2s_last_write_us;
+static volatile uint32_t s_i2s_max_write_us;
+static volatile uint32_t s_i2s_sent_events;
+static volatile uint32_t s_i2s_queue_overflow;
+static volatile uint32_t s_i2s_frame_bytes;
+static volatile uint32_t s_frame_gap_count;
+static volatile uint32_t s_frame_gap_last_us;
+static volatile uint32_t s_frame_gap_max_us;
+static volatile uint64_t s_frame_gap_sum_us;
+
+static void i2s_stats_reset(void)
+{
+    s_i2s_written_bytes = 0;
+    /* Do not zero the ISR counter: snapshot it so late completion events from
+     * the previous stream cannot make sent exceed written. */
+    s_i2s_sent_base = s_i2s_sent_bytes;
+    s_i2s_write_calls = 0;
+    s_i2s_write_timeouts = 0;
+    s_i2s_last_write_us = 0;
+    s_i2s_max_write_us = 0;
+    s_i2s_sent_events = 0;
+    s_i2s_queue_overflow = 0;
+    s_i2s_frame_bytes = 0;
+    s_frame_gap_count = 0;
+    s_frame_gap_last_us = 0;
+    s_frame_gap_max_us = 0;
+    s_frame_gap_sum_us = 0;
+#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
+    espaudiocore_reset_io_stats();
+#endif
+}
+
+void pod_audio_note_i2s_write(size_t bytes, int timeout, uint32_t elapsed_us)
+{
+    if (s_pos_armed && bytes > 0) {
+        /* Start the playback clock on the first real PCM write, so data
+         * queued before the decoder task started is not counted twice. */
+        s_pos_sent_base = s_i2s_sent_bytes;
+        s_pos_armed = false;
+    }
+    s_i2s_write_calls++;
+    s_i2s_written_bytes += (uint32_t)bytes;
+    s_i2s_last_write_us = elapsed_us;
+    if (elapsed_us > s_i2s_max_write_us) s_i2s_max_write_us = elapsed_us;
+    if (timeout) s_i2s_write_timeouts++;
+}
+
+static bool i2s_sent_cb(i2s_chan_handle_t handle, i2s_event_data_t *event,
+                        void *user_ctx)
+{
+    (void)handle;
+    (void)user_ctx;
+    if (event) {
+        s_i2s_sent_bytes += (uint32_t)event->size;
+        s_i2s_sent_events++;
+    }
+    return false;
+}
+
+static bool i2s_qovf_cb(i2s_chan_handle_t handle, i2s_event_data_t *event,
+                        void *user_ctx)
+{
+    (void)handle;
+    (void)event;
+    (void)user_ctx;
+    s_i2s_queue_overflow++;
+    return false;
+}
+
+void pod_audio_note_frame_gap(uint32_t gap_us)
+{
+    s_frame_gap_count++;
+    s_frame_gap_last_us = gap_us;
+    s_frame_gap_sum_us += gap_us;
+    if (gap_us > s_frame_gap_max_us) s_frame_gap_max_us = gap_us;
+}
+
+esp_err_t pod_audio_i2s_stats(pod_audio_i2s_stats_t *out)
+{
+    if (!out) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    if (!s_tx) return ESP_ERR_INVALID_STATE;
+
+    i2s_chan_info_t info = {};
+    if (i2s_channel_get_info(s_tx, &info) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    out->enabled = info.is_enabled;
+    out->bclk_hz = info.bclk_hz;
+    out->frame_bytes = s_i2s_frame_bytes;
+    out->dma_buf_bytes = info.total_dma_buf_size;
+    out->dma_desc_num = POD_I2S_DMA_DESC_NUM;
+    out->dma_frame_num = POD_I2S_DMA_FRAME_NUM;
+    if (info.mode_cfg) {
+        const i2s_std_config_t *cfg = (const i2s_std_config_t *)info.mode_cfg;
+        out->sample_rate = cfg->clk_cfg.sample_rate_hz;
+    }
+
+    out->written_bytes = s_i2s_written_bytes;
+    uint32_t sent_since = s_i2s_sent_bytes - s_i2s_sent_base;
+    out->sent_bytes = sent_since;
+
+    uint32_t pending = 0;
+    if (s_i2s_written_bytes > sent_since) {
+        pending = s_i2s_written_bytes - sent_since;
+    }
+    if (pending > out->dma_buf_bytes) pending = out->dma_buf_bytes;
+    out->pending_bytes = pending;
+    out->underrun_bytes =
+        (sent_since > s_i2s_written_bytes)
+            ? (sent_since - s_i2s_written_bytes)
+            : 0;
+    out->write_calls = s_i2s_write_calls;
+    out->write_timeouts = s_i2s_write_timeouts;
+    out->last_write_us = s_i2s_last_write_us;
+    out->max_write_us = s_i2s_max_write_us;
+    out->sent_events = s_i2s_sent_events;
+    out->queue_overflow = s_i2s_queue_overflow;
+    out->frame_count = s_frame_gap_count;
+    out->frame_gap_last_us = s_frame_gap_last_us;
+    out->frame_gap_max_us = s_frame_gap_max_us;
+    out->frame_gap_avg_us = s_frame_gap_count
+                                ? (uint32_t)(s_frame_gap_sum_us /
+                                             s_frame_gap_count)
+                                : 0;
+    out->frame_gap_sum_us = s_frame_gap_sum_us;
+#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
+    espaudiocore_get_io_stats(&out->io_read_us, &out->io_read_calls,
+                              &out->io_read_max_us);
+#else
+    out->io_read_us = 0;
+    out->io_read_calls = 0;
+    out->io_read_max_us = 0;
+#endif
+    return ESP_OK;
+}
 
 static void meta_collect(pod_audio_metadata_t *dst,
                          const espaudiocore_meta_t *meta)
@@ -208,7 +364,14 @@ static esp_err_t create_i2s_tx(void)
     std_cfg.gpio_cfg.invert_flags.ws_inv = false;
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg),
                         TAG, "i2s std mode");
+    const i2s_event_callbacks_t cbs = {
+        .on_sent = i2s_sent_cb,
+        .on_send_q_ovf = i2s_qovf_cb,
+    };
+    ESP_RETURN_ON_ERROR(i2s_channel_register_event_callback(s_tx, &cbs, NULL),
+                        TAG, "i2s callbacks");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "i2s enable");
+    i2s_stats_reset();
     return ESP_OK;
 }
 
@@ -249,6 +412,7 @@ esp_err_t pod_audio_play(const char *path)
         (void)espaudiocore_stop();
     }
 
+    i2s_stats_reset();
     snprintf(s_path, sizeof(s_path), "%s", path);
     s_error[0] = '\0';
     audio_meta_clear(&s_play_meta);
@@ -310,6 +474,13 @@ esp_err_t pod_audio_play(const char *path)
     }
 
     s_state = POD_AUDIO_PLAYING;
+    s_i2s_frame_bytes = (uint32_t)((channels ? channels : 2) * 4);
+    s_pos_rate = rate ? rate : 48000;
+    s_pos_frame_bytes = s_i2s_frame_bytes;
+    s_pos_base_ms = 0;
+    s_pos_pause_ms = 0;
+    s_pos_sent_base = s_i2s_sent_bytes;
+    s_pos_armed = true;
 
 done:
     audio_unlock();
@@ -321,7 +492,9 @@ esp_err_t pod_audio_pause(void)
     audio_lock();
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_state == POD_AUDIO_PLAYING) {
+        int64_t pos = pod_audio_position_ms();
         err = espaudiocore_pause();
+        if (err == ESP_OK) s_pos_pause_ms = pos;
     }
     audio_unlock();
     return err;
@@ -333,6 +506,10 @@ esp_err_t pod_audio_resume(void)
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_state == POD_AUDIO_PAUSED) {
         err = espaudiocore_resume();
+        if (err == ESP_OK) {
+            s_pos_base_ms = s_pos_pause_ms;
+            s_pos_sent_base = s_i2s_sent_bytes;
+        }
     }
     audio_unlock();
     return err;
@@ -358,6 +535,13 @@ esp_err_t pod_audio_seek_ms(int64_t ms)
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_state == POD_AUDIO_PLAYING || s_state == POD_AUDIO_PAUSED) {
         err = espaudiocore_seek_ms(ms);
+        if (err == ESP_OK) {
+            if (ms < 0) ms = 0;
+            s_pos_base_ms = ms;
+            s_pos_pause_ms = ms;
+            s_pos_sent_base = s_i2s_sent_bytes;
+            s_pos_armed = true;
+        }
     }
     audio_unlock();
     return err;
@@ -398,7 +582,17 @@ bool pod_audio_is_running(void)
 
 int64_t pod_audio_position_ms(void)
 {
-    return espaudiocore_get_position_ms();
+    if (s_state == POD_AUDIO_PAUSED) {
+        return s_pos_pause_ms;
+    }
+    if (s_state != POD_AUDIO_PLAYING || s_pos_armed || !s_pos_rate ||
+        !s_pos_frame_bytes) {
+        return s_pos_base_ms;
+    }
+
+    uint32_t sent = s_i2s_sent_bytes - s_pos_sent_base;
+    uint64_t frames = (uint64_t)sent / s_pos_frame_bytes;
+    return s_pos_base_ms + (int64_t)((frames * 1000ULL) / s_pos_rate);
 }
 
 int64_t pod_audio_duration_ms(void)

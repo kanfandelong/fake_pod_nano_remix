@@ -53,6 +53,7 @@ GLYPH = struct.Struct("<IHBBbbH")
 CODEPOINT_BLOCKS = (
     (0x0020, 0x007E),  # ASCII
     (0x00A0, 0x00FF),  # Latin-1 supplement
+    (0x0400, 0x04FF),  # Cyrillic (Russian and friends)
     (0x2000, 0x206F),  # general punctuation
     (0x3000, 0x303F),  # CJK punctuation
     (0x3040, 0x309F),  # Hiragana

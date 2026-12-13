@@ -5,7 +5,10 @@
 #include "pod_font.h"
 
 #include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -414,4 +417,122 @@ esp_err_t pod_font_read(size_t offset, void *dst, size_t len)
     if (!s_partition) return ESP_ERR_INVALID_STATE;
     if (!dst || offset + len > s_partition->size) return ESP_ERR_INVALID_ARG;
     return esp_partition_read(s_partition, offset, dst, len);
+}
+
+#define FONT_ERASE_CHUNK (64 * 1024)
+#define FONT_WRITE_CHUNK (16 * 1024)
+
+esp_err_t pod_font_install_image(const char *path,
+                                 pod_font_progress_t progress, void *ctx)
+{
+    if (!path || !path[0]) return ESP_ERR_INVALID_ARG;
+
+    const esp_partition_t *part = s_partition;
+    if (!part) {
+        part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                        (esp_partition_subtype_t)0x40,
+                                        POD_FONT_PARTITION_LABEL);
+    }
+    if (!part) {
+        ESP_LOGE(TAG, "font partition not found");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ESP_LOGE(TAG, "cannot stat %s", path);
+        return ESP_ERR_NOT_FOUND;
+    }
+    size_t size = (size_t)st.st_size;
+    if (size < sizeof(pod_font_header_t) || size > part->size) {
+        ESP_LOGE(TAG, "font image size %u does not fit partition %u",
+                 (unsigned)size, (unsigned)part->size);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return ESP_ERR_NOT_FOUND;
+
+    pod_font_header_t h;
+    if (fread(&h, 1, sizeof(h), fp) != sizeof(h) ||
+        h.magic != POD_FONT_MAGIC || h.version != POD_FONT_VERSION ||
+        h.count == 0 || h.count > POD_FONT_MAX_FACES ||
+        h.header_size < sizeof(h) ||
+        h.header_size > size || h.blob_size > size ||
+        h.blob_size > part->size) {
+        ESP_LOGE(TAG, "%s is not a valid packed font image", path);
+        fclose(fp);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    pod_font_entry_t entries[POD_FONT_MAX_FACES];
+    size_t entries_size = h.count * sizeof(pod_font_entry_t);
+    if (h.header_size < sizeof(h) + entries_size) {
+        fclose(fp);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (fread(entries, 1, entries_size, fp) != entries_size) {
+        fclose(fp);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    for (uint16_t i = 0; i < h.count; i++) {
+        if (entries[i].length == 0 ||
+            entries[i].offset < h.header_size ||
+            (uint64_t)entries[i].offset + entries[i].length > h.blob_size) {
+            ESP_LOGE(TAG, "font face %u is out of range", i);
+            fclose(fp);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Erase and write in bounded chunks so the display task is not stalled
+     * by one monolithic 8 MB operation. */
+    for (size_t off = 0; off < part->size; off += FONT_ERASE_CHUNK) {
+        size_t n = part->size - off;
+        if (n > FONT_ERASE_CHUNK) n = FONT_ERASE_CHUNK;
+        esp_err_t err = esp_partition_erase_range(part, off, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "erase at 0x%x failed: %s", (unsigned)off,
+                     esp_err_to_name(err));
+            fclose(fp);
+            return err;
+        }
+        if (progress) progress((int)((uint64_t)off * 40 / part->size), ctx);
+    }
+
+    rewind(fp);
+    uint8_t *buf = malloc(FONT_WRITE_CHUNK);
+    if (!buf) {
+        fclose(fp);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t done = 0;
+    while (done < size) {
+        size_t want = size - done;
+        if (want > FONT_WRITE_CHUNK) want = FONT_WRITE_CHUNK;
+        size_t n = fread(buf, 1, want, fp);
+        if (n == 0) {
+            free(buf);
+            fclose(fp);
+            return ESP_ERR_INVALID_SIZE;
+        }
+        esp_err_t err = esp_partition_write(part, done, buf, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "write at 0x%x failed: %s", (unsigned)done,
+                     esp_err_to_name(err));
+            free(buf);
+            fclose(fp);
+            return err;
+        }
+        done += n;
+        if (progress) {
+            progress(40 + (int)((uint64_t)done * 60 / size), ctx);
+        }
+    }
+
+    free(buf);
+    fclose(fp);
+    ESP_LOGI(TAG, "font image installed: %u bytes", (unsigned)size);
+    return ESP_OK;
 }

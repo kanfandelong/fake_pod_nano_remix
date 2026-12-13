@@ -16,13 +16,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "cs43131.h"
+#include "pod_audio.h"
 #include "pod_dac2.h"
 #include "pod_ui.h"
+#include "pod_display.h"
 #include "driver/i2c_master.h"
 #include "esp_chip_info.h"
 #include "esp_console.h"
@@ -38,6 +41,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "soc/soc.h"
 
 static const char *TAG = "pod_debug";
@@ -382,6 +386,145 @@ static int cmd_taskload(int argc, char **argv)
     PRINT_ERROR("Requires configGENERATE_RUN_TIME_STATS and configUSE_TRACE_FACILITY");
     return 2;
 #endif
+}
+
+/* -------------------------------------------------------------------------- */
+/* I2S DMA diagnostics                                                        */
+/* -------------------------------------------------------------------------- */
+
+static uint32_t i2s_fill_percent(const pod_audio_i2s_stats_t *s)
+{
+    if (!s->dma_buf_bytes) return 0;
+    return (uint32_t)((uint64_t)s->pending_bytes * 100 /
+                      s->dma_buf_bytes);
+}
+
+static int cmd_i2sstat(int argc, char **argv)
+{
+    int seconds = 0;
+    if (argc >= 2) {
+        seconds = atoi(argv[1]);
+        if (seconds < 0 || seconds > 30) {
+            PRINT_ERROR("Usage: i2sstat [0-30]");
+            return 1;
+        }
+    }
+
+    pod_audio_i2s_stats_t s;
+    esp_err_t err = pod_audio_i2s_stats(&s);
+    if (err != ESP_OK) {
+        PRINT_ERROR("I2S stats unavailable: %s", esp_err_to_name(err));
+        return 2;
+    }
+
+    PRINT_INFO("I2S0 %s, %u Hz, BCLK %u Hz, DMA %u x %u frames = %u B",
+               s.enabled ? "enabled" : "disabled", (unsigned)s.sample_rate,
+               (unsigned)s.bclk_hz, (unsigned)s.dma_desc_num,
+               (unsigned)s.dma_frame_num, (unsigned)s.dma_buf_bytes);
+    PRINT_INFO("position=%lld ms, state=%d",
+               (long long)pod_audio_position_ms(), (int)pod_audio_state());
+    PRINT_INFO("queue: written=%u pending=%u (%u%%), underrun_total=%u B, "
+               "sent_events=%u qovf=%u",
+               (unsigned)s.written_bytes, (unsigned)s.pending_bytes,
+               (unsigned)i2s_fill_percent(&s), (unsigned)s.underrun_bytes,
+               (unsigned)s.sent_events, (unsigned)s.queue_overflow);
+    PRINT_INFO("write: calls=%u timeouts=%u last=%u us max=%u us",
+               (unsigned)s.write_calls, (unsigned)s.write_timeouts,
+               (unsigned)s.last_write_us, (unsigned)s.max_write_us);
+
+    uint32_t buffer_ms = 0;
+    if (s.sample_rate && s.frame_bytes) {
+        buffer_ms = (uint32_t)((uint64_t)s.dma_buf_bytes * 1000 /
+                               ((uint64_t)s.sample_rate * s.frame_bytes));
+    }
+    PRINT_INFO("frame gap: count=%u last=%u avg=%u max=%u us; "
+               "DMA buffer ~%u ms",
+               (unsigned)s.frame_count, (unsigned)s.frame_gap_last_us,
+               (unsigned)s.frame_gap_avg_us, (unsigned)s.frame_gap_max_us,
+               (unsigned)buffer_ms);
+    PRINT_INFO("file read: calls=%u total=%llu us max=%u us",
+               (unsigned)s.io_read_calls,
+               (unsigned long long)s.io_read_us,
+               (unsigned)s.io_read_max_us);
+
+    if (seconds == 0) return 0;
+
+    uint32_t min_fill = 100, max_fill = 0;
+    uint64_t sum_fill = 0;
+    int samples = seconds * 50;
+    int got = 0;
+    uint32_t timeouts0 = s.write_timeouts;
+    uint32_t calls0 = s.write_calls;
+    uint32_t sent0 = s.sent_events;
+    uint32_t qovf0 = s.queue_overflow;
+    uint32_t under0 = s.underrun_bytes;
+    uint32_t gap0 = s.frame_count;
+    uint64_t gapsum0 = s.frame_gap_sum_us;
+    uint64_t io0 = s.io_read_us;
+    uint32_t ioc0 = s.io_read_calls;
+
+    for (int i = 0; i < samples; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (pod_audio_i2s_stats(&s) != ESP_OK) break;
+        uint32_t fill = i2s_fill_percent(&s);
+        if (got == 0 || fill < min_fill) min_fill = fill;
+        if (fill > max_fill) max_fill = fill;
+        sum_fill += fill;
+        got++;
+    }
+
+    uint32_t avg_fill = got ? (uint32_t)(sum_fill / (uint64_t)got) : 0;
+    if (s.write_calls < calls0 || s.sent_events < sent0 ||
+        s.queue_overflow < qovf0 || s.frame_count < gap0) {
+        PRINT_WARNING("stats reset during the window (track changed); "
+                      "run i2sstat again");
+        return 0;
+    }
+    uint32_t d_timeouts = s.write_timeouts - timeouts0;
+    uint32_t d_calls = s.write_calls - calls0;
+    uint32_t d_sent = s.sent_events - sent0;
+    uint32_t d_qovf = s.queue_overflow - qovf0;
+    uint32_t d_under = (s.underrun_bytes >= under0)
+                           ? (s.underrun_bytes - under0)
+                           : 0;
+    uint32_t d_gap = s.frame_count - gap0;
+    uint64_t d_gap_sum = (s.frame_gap_sum_us >= gapsum0)
+                             ? (s.frame_gap_sum_us - gapsum0)
+                             : 0;
+    uint64_t d_io = (s.io_read_us >= io0) ? (s.io_read_us - io0) : 0;
+    uint32_t d_ioc = s.io_read_calls - ioc0;
+    uint32_t gap_avg_us = d_gap ? (uint32_t)(d_gap_sum / d_gap) : 0;
+    uint32_t io_per_frame = d_gap ? (uint32_t)(d_io / d_gap) : 0;
+    uint32_t decode_est_us =
+        gap_avg_us > io_per_frame ? gap_avg_us - io_per_frame : 0;
+
+    PRINT_INFO("over %d s: fill min=%u%% avg=%u%% max=%u%%",
+               seconds, (unsigned)min_fill, (unsigned)avg_fill,
+               (unsigned)max_fill);
+    PRINT_INFO("delta: write_calls=%u timeouts=%u sent_events=%u qovf=%u "
+               "underrun=%u B",
+               (unsigned)d_calls, (unsigned)d_timeouts, (unsigned)d_sent,
+               (unsigned)d_qovf, (unsigned)d_under);
+    PRINT_INFO("per frame: gap avg=%u us (max=%u), io=%u us, decode~=%u us, "
+               "frames=%u (io total %llu us/%u calls)",
+               (unsigned)gap_avg_us, (unsigned)s.frame_gap_max_us,
+               (unsigned)io_per_frame, (unsigned)decode_est_us,
+               (unsigned)d_gap, (unsigned long long)d_io, (unsigned)d_ioc);
+
+    if (d_timeouts > 0) {
+        PRINT_WARNING("DMA full/backpressure: decoder is throttled by I2S, "
+                      "not underrunning");
+    } else if (d_under > 0) {
+        PRINT_WARNING("DMA underran during this window: %u bytes of silence "
+                      "were sent because the decoder did not keep up",
+                      (unsigned)d_under);
+    } else if (min_fill == 0 && d_sent > 0) {
+        PRINT_INFO("queue hit empty between large writes, but underrun did "
+                    "not grow in this window");
+    } else {
+        PRINT_INFO("queue stayed non-empty: no underrun observed");
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -933,6 +1076,51 @@ static int cmd_coverraw(int argc, char **argv)
     return 0;
 }
 
+static int cmd_gram(int argc, char **argv)
+{
+    int x = 0;
+    int y = 0;
+    int w = 16;
+    int h = 4;
+    if (argc >= 2) x = atoi(argv[1]);
+    if (argc >= 3) y = atoi(argv[2]);
+    if (argc >= 4) w = atoi(argv[3]);
+    if (argc >= 5) h = atoi(argv[4]);
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        w > 64 || h > 64 || (size_t)w * h * 3 > 3072) {
+        PRINT_ERROR("Usage: gram <x> <y> <w> <h> (max 64x64, 3072 bytes)");
+        return 1;
+    }
+
+    size_t bytes = (size_t)w * h * 3;
+    uint8_t *buf = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buf) {
+        PRINT_ERROR("Memory allocation failed.");
+        return 2;
+    }
+    esp_err_t err = pod_display_read_gram(x, y, w, h, buf, bytes);
+    if (err != ESP_OK) {
+        heap_caps_free(buf);
+        PRINT_ERROR("GRAM read failed: %s", esp_err_to_name(err));
+        return 2;
+    }
+
+    PRINT_INFO("GRAM x=%d..%d y=%d..%d, BGR888:", x, x + w - 1,
+               y, y + h - 1);
+    for (int row = 0; row < h; row++) {
+        printf("y=%d:", y + row);
+        for (int col = 0; col < w; col++) {
+            size_t i = ((size_t)row * w + col) * 3;
+            printf(" %02x%02x%02x", buf[i], buf[i + 1], buf[i + 2]);
+        }
+        printf("\n");
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    heap_caps_free(buf);
+    return 0;
+}
+
 static int cmd_echo(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1179,6 +1367,54 @@ static int cmd_uiscroll(int argc, char **argv)
     return 0;
 }
 
+static int cmd_dispclk(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: dispclk <40|80>");
+        return 1;
+    }
+    int mhz = atoi(argv[1]);
+    if (mhz != 40 && mhz != 80) {
+        PRINT_ERROR("Usage: dispclk <40|80>");
+        return 1;
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("podcfg", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, "disp80", mhz == 80 ? 1 : 0);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        PRINT_ERROR("NVS write failed: %s", esp_err_to_name(err));
+        return 1;
+    }
+
+    PRINT_INFO("display QSPI clock selection: %d MHz (reboot to apply)", mhz);
+    return 0;
+}
+
+static int cmd_uilang(int argc, char **argv)
+{
+    if (argc < 2) {
+        PRINT_ERROR("Usage: uilang <en|zh|toggle>");
+        return 1;
+    }
+    if (strcmp(argv[1], "en") == 0) {
+        pod_ui_set_language(0);
+    } else if (strcmp(argv[1], "zh") == 0) {
+        pod_ui_set_language(1);
+    } else if (strcmp(argv[1], "toggle") == 0) {
+        pod_ui_set_language(pod_ui_get_language() ? 0 : 1);
+    } else {
+        PRINT_ERROR("Usage: uilang <en|zh|toggle>");
+        return 1;
+    }
+    PRINT_INFO("UI language: %s", pod_ui_get_language() ? "zh" : "en");
+    return 0;
+}
+
 static int cmd_reboot(int argc, char **argv)
 {
     (void)argc;
@@ -1200,6 +1436,7 @@ static const esp_console_cmd_t s_commands[] = {
     {.command = "tasklist", .help = "Print task list and stack info", .hint = NULL, .func = cmd_tasklist},
     {.command = "tasks", .help = "Alias for tasklist", .hint = NULL, .func = cmd_tasklist},
     {.command = "taskload", .help = "Show CPU load over N seconds, or total task runtime with 0", .hint = "taskload [seconds|0]", .func = cmd_taskload},
+    {.command = "i2sstat", .help = "Show I2S DMA queue/fill and write backpressure", .hint = "i2sstat [0-30]", .func = cmd_i2sstat},
     {.command = "backtrace", .help = "Print current task backtrace", .hint = NULL, .func = cmd_backtrace},
     {.command = "backtrace_all", .help = "Print all task backtraces", .hint = NULL, .func = cmd_backtrace_all},
     {.command = "espreg", .help = "Read or write a register (with optional bit)", .hint = "espreg <-r|-w> <address> [-bit <bit>] [value]", .func = cmd_espreg},
@@ -1239,8 +1476,11 @@ static const esp_console_cmd_t s_commands[] = {
     {.command = "coredump", .help = "Show coredump partition", .hint = NULL, .func = cmd_coredump},
     {.command = "b64", .help = "Dump a file as base64", .hint = "b64 <file>", .func = cmd_b64},
     {.command = "coverraw", .help = "Dump the current decoded cover", .hint = NULL, .func = cmd_coverraw},
+    {.command = "gram", .help = "Read CO5300 GRAM pixels (BGR888)", .hint = "gram <x> <y> <w> <h>", .func = cmd_gram},
     {.command = "echo", .help = "Echo arguments", .hint = "echo [text ...]", .func = cmd_echo},
     {.command = "reboot", .help = "Restart the device", .hint = NULL, .func = cmd_reboot},
+    {.command = "uilang", .help = "Switch UI language (en/zh/toggle)", .hint = "uilang <en|zh|toggle>", .func = cmd_uilang},
+    {.command = "dispclk", .help = "Set display QSPI clock (40/80 MHz, reboot to apply)", .hint = "dispclk <40|80>", .func = cmd_dispclk},
 };
 
 esp_err_t pod_debug_start(i2c_master_bus_handle_t i2c_bus)

@@ -15,6 +15,7 @@
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
@@ -22,6 +23,8 @@
 #include "dsps_biquad.h"
 #include "dsps_biquad_gen.h"
 #include "dsps_mul.h"
+
+#include "sla0815_waveforms.h"
 
 static const char *TAG = "pod_dac2";
 
@@ -32,7 +35,7 @@ static const char *TAG = "pod_dac2";
 #define DAC2_DIN_GPIO       42
 
 #define DAC2_BLOCK          256
-#define DAC2_RING_BYTES     16384
+#define DAC2_RING_BYTES     4096
 #define DAC2_TASK_STACK     4096
 #define DAC2_TASK_PRIORITY  4
 #define DAC2_TASK_CORE      1
@@ -41,11 +44,43 @@ static const char *TAG = "pod_dac2";
 #define DAC2_CUTOFF_DEF_HZ  100
 #define DAC2_Q              0.7071f
 
+/* Factory realme RMX3301 SLA0815 waveforms (24 kHz, signed 8-bit).  The
+ * CLICK is the full press click; TICK is the light, ultra-sharp effect used
+ * by the stock UI for list/encoder steps.  They already contain the attack,
+ * decay and braking, so they are played as-is (only resampled). */
+typedef struct {
+    const int8_t *data;
+    size_t length;
+    float gain;
+    uint32_t gap_us;
+} haptic_pcm_t;
+
+static const haptic_pcm_t s_haptic_pcm[] = {
+    [POD_DAC2_HAPTIC_PRESS] = {
+        .data = pod_haptic_click_24k,
+        .length = sizeof(pod_haptic_click_24k),
+        .gain = 1.0f,
+        .gap_us = 80000,
+    },
+    [POD_DAC2_HAPTIC_TICK] = {
+        .data = pod_haptic_tick_24k,
+        .length = sizeof(pod_haptic_tick_24k),
+        .gain = 1.2f,
+        .gap_us = 25000,
+    },
+};
+
+#define DAC2_HAPTIC_COUNT (sizeof(s_haptic_pcm) / sizeof(s_haptic_pcm[0]))
+#define DAC2_HAPTIC_SRC_RATE 24000
+
 static i2s_chan_handle_t s_tx;
 static RingbufHandle_t s_ring;
 static TaskHandle_t s_task;
 
 static volatile bool s_enabled;
+static volatile pod_dac2_mode_t s_mode = POD_DAC2_MODE_BASS;
+static volatile uint8_t s_haptic_req;
+static int64_t s_haptic_last_us[DAC2_HAPTIC_COUNT];
 static volatile bool s_filter = true;
 static volatile bool s_reset;
 static volatile uint16_t s_cutoff_hz = DAC2_CUTOFF_DEF_HZ;
@@ -179,6 +214,53 @@ static void dac2_process(const int16_t *mono, size_t frames)
     }
 }
 
+static void dac2_play_haptic(pod_dac2_haptic_t effect)
+{
+    if ((unsigned)effect >= DAC2_HAPTIC_COUNT) return;
+    const haptic_pcm_t *wave = &s_haptic_pcm[effect];
+
+    uint32_t rate = s_rate ? s_rate : 48000;
+    size_t total = (size_t)(((uint64_t)wave->length * rate +
+                             DAC2_HAPTIC_SRC_RATE - 1) /
+                            DAC2_HAPTIC_SRC_RATE);
+    const float step = (float)DAC2_HAPTIC_SRC_RATE / (float)rate;
+
+    for (size_t pos = 0; pos < total;) {
+        size_t n = total - pos;
+        if (n > DAC2_BLOCK) n = DAC2_BLOCK;
+
+        for (size_t i = 0; i < n; i++) {
+            float src = (float)(pos + i) * step;
+            size_t idx = (size_t)src;
+            float frac = src - (float)idx;
+
+            float v = 0.0f;
+            if (idx < wave->length) {
+                float a = (float)wave->data[idx];
+                float b = (idx + 1 < wave->length)
+                              ? (float)wave->data[idx + 1]
+                              : 0.0f;
+                v = (a + (b - a) * frac) * (wave->gain / 127.0f);
+            }
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            int32_t q = (int32_t)(v * 32767.0f);
+            if (q > 32767) q = 32767;
+            if (q < -32768) q = -32768;
+            s_out[i] = (int16_t)q;
+        }
+
+        size_t written = 0;
+        esp_err_t err = i2s_channel_write(s_tx, s_out, n * sizeof(int16_t),
+                                          &written, pdMS_TO_TICKS(30));
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "DAC2 haptic write failed: %s", esp_err_to_name(err));
+            break;
+        }
+        pos += n;
+    }
+}
+
 static void dac2_task(void *arg)
 {
     (void)arg;
@@ -213,6 +295,18 @@ static void dac2_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
+        }
+
+        if (s_mode == POD_DAC2_MODE_TOUCH) {
+            uint8_t req = s_haptic_req;
+            if (req) {
+                s_haptic_req = 0;
+                dac2_play_haptic((pod_dac2_haptic_t)(req - 1));
+            } else {
+                dac2_write_silence();
+            }
+            vTaskDelay(pdMS_TO_TICKS(4));
+            continue;
         }
 
         size_t size = 0;
@@ -330,6 +424,41 @@ void pod_dac2_set_enabled(bool enabled)
     if (!enabled) dac2_drain();
 }
 
+void pod_dac2_set_mode(pod_dac2_mode_t mode)
+{
+    if (mode != POD_DAC2_MODE_BASS && mode != POD_DAC2_MODE_TOUCH) return;
+    if (mode == s_mode) return;
+    s_mode = mode;
+    s_haptic_req = 0;
+    if (mode == POD_DAC2_MODE_TOUCH) {
+        dac2_drain();
+    }
+    ESP_LOGI(TAG, "mode: %s", mode == POD_DAC2_MODE_TOUCH ? "touch" : "bass");
+}
+
+pod_dac2_mode_t pod_dac2_get_mode(void)
+{
+    return s_mode;
+}
+
+void pod_dac2_haptic_play(pod_dac2_haptic_t effect)
+{
+    if (!s_enabled || s_mode != POD_DAC2_MODE_TOUCH) return;
+    if ((unsigned)effect >= DAC2_HAPTIC_COUNT) return;
+
+    int64_t now = esp_timer_get_time();
+    if (now - s_haptic_last_us[effect] <
+        (int64_t)s_haptic_pcm[effect].gap_us) {
+        return;
+    }
+    s_haptic_last_us[effect] = now;
+
+    /* A press is more important than a tick that is still pending. */
+    if (s_haptic_req == 0 || effect == POD_DAC2_HAPTIC_PRESS) {
+        s_haptic_req = (uint8_t)effect + 1;
+    }
+}
+
 void pod_dac2_set_filter(bool enabled)
 {
     s_filter = enabled;
@@ -365,8 +494,8 @@ void pod_dac2_feed_pcm(void *user, const int32_t *samples, size_t frames,
 {
     (void)user;
     (void)bits;
-    if (!s_enabled || !s_ring || !samples || frames == 0 ||
-        channels == 0) {
+    if (!s_enabled || s_mode != POD_DAC2_MODE_BASS || !s_ring || !samples ||
+        frames == 0 || channels == 0) {
         return;
     }
     if (rate) s_want_rate = rate;

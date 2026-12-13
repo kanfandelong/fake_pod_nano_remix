@@ -104,6 +104,13 @@ lv_font_t *pod_font_load_font(uint16_t pixel_size);
 /* Read raw bytes from the font partition. */
 esp_err_t pod_font_read(size_t offset, void *dst, size_t len);
 
+/* Validate a packed 8 MB font-partition image and write it to the font
+ * partition.  The image must start with the FONT header used by
+ * tools/pack_font_partition.py.  The caller must reboot afterwards. */
+typedef void (*pod_font_progress_t)(int percent, void *ctx);
+esp_err_t pod_font_install_image(const char *path,
+                                 pod_font_progress_t progress, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

@@ -52,6 +52,40 @@ esp_err_t pod_audio_get_format(uint32_t *rate, uint8_t *channels, uint8_t *bits)
 const char *pod_audio_current_path(void);
 const char *pod_audio_last_error(void);
 
+/* I2S DMA health snapshot for the diagnostics console.  written/sent are
+ * 32-bit wrapping counters; pending is their difference clamped to the DMA
+ * buffer size.  timeout counts i2s_channel_write() calls that found no free
+ * DMA descriptor, i.e. the decoder was ahead of the DAC. */
+typedef struct {
+    bool enabled;
+    uint32_t sample_rate;
+    uint32_t frame_bytes;
+    uint32_t bclk_hz;
+    uint32_t dma_desc_num;
+    uint32_t dma_frame_num;
+    uint32_t dma_buf_bytes;
+    uint32_t written_bytes;
+    uint32_t sent_bytes;
+    uint32_t pending_bytes;
+    uint32_t underrun_bytes;
+    uint32_t write_calls;
+    uint32_t write_timeouts;
+    uint32_t last_write_us;
+    uint32_t max_write_us;
+    uint32_t sent_events;
+    uint32_t queue_overflow;
+    uint32_t frame_count;
+    uint32_t frame_gap_last_us;
+    uint32_t frame_gap_max_us;
+    uint32_t frame_gap_avg_us;
+    uint64_t frame_gap_sum_us;
+    uint64_t io_read_us;
+    uint32_t io_read_calls;
+    uint32_t io_read_max_us;
+} pod_audio_i2s_stats_t;
+
+esp_err_t pod_audio_i2s_stats(pod_audio_i2s_stats_t *out);
+
 /* One-shot natural end-of-stream notification (manual stop does not set it). */
 bool pod_audio_take_eos(void);
 void pod_audio_clear_eos(void);

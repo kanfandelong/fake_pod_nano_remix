@@ -5,25 +5,29 @@ Layout (offsets come from ``partitions.csv`` and ``build/flasher_args.json``)::
 
     0x000000  bootloader         build/bootloader/bootloader.bin
     0x008000  partition table    build/partition_table/partition-table.bin
-    0x010000  factory app        build/fake_pod_nano_remix.bin
-    0x410000  font, 8 MB         font_data/font_partition.bin
-    0xC30000  littlefs, empty    generated (formatted, no files)
+    0x030000  littlefs           generated empty or --littlefs-image
+    0x300000  factory app        build/fake_pod_nano_remix.bin
+    0x600000  app (sideload)     left blank (0xFF)
+    0x800000  font, 8 MB         font_data/font_partition.bin
 
 Gaps are filled with 0xFF, so the result can be written to offset 0 in a
-single flash operation.
+single flash operation.  ``--nvs-image`` can preserve an extracted NVS image
+instead of leaving that region blank.
 
-The littlefs partition is a real, empty, formatted littlefs image (on-disk
-version 2.1, 4096-byte blocks, no entries) so the firmware mounts it without
-reformatting on first boot.  The format matches the configuration used by
+The littlefs partition is a real, formatted littlefs image (on-disk version
+2.1, 4096-byte blocks) so the firmware mounts it without reformatting on first
+boot.  The format matches the configuration used by
 ``components/joltwallet__littlefs``, whose block size is fixed at 4096 and
-whose ``LFS_DISK_VERSION`` is 0x00020001.
+whose ``LFS_DISK_VERSION`` is 0x00020001.  Pass ``--littlefs-image`` to pack a
+migrated filesystem instead of an empty one.
 
 Usage::
 
     python tools/pack_firmware.py
     python tools/pack_firmware.py --output build/my_16mb.bin
+    python tools/pack_firmware.py --littlefs-image build/littlefs_new.bin
 
-Building the littlefs image needs the system ``littlefs`` package
+Building the empty littlefs image needs the system ``littlefs`` package
 (``pip install littlefs-python``).
 """
 
@@ -172,6 +176,14 @@ def main() -> int:
         "--flash-size", type=lambda s: int(s, 0), default=DEFAULT_FLASH_SIZE,
         help="total flash size in bytes (default: 16 MiB)",
     )
+    parser.add_argument(
+        "--littlefs-image", type=Path,
+        help="pack this LittleFS image instead of formatting an empty one",
+    )
+    parser.add_argument(
+        "--nvs-image", type=Path,
+        help="pack this NVS image instead of leaving the NVS partition blank",
+    )
     args = parser.parse_args()
 
     flash_size = args.flash_size
@@ -185,6 +197,7 @@ def main() -> int:
     app_part = parts["factory"]
     font_part = parts["font"]
     lfs_part = parts["littlefs"]
+    nvs_part = parts.get("nvs")
 
     flasher = json.loads(FLASHER_ARGS.read_text())
     flash_files = {int(addr, 16): BUILD / name
@@ -205,7 +218,34 @@ def main() -> int:
             f"0x{font_part.size:X}"
         )
 
-    lfs_image = make_empty_littlefs(lfs_part.size)
+    if args.littlefs_image:
+        lfs_path = (args.littlefs_image
+                    if args.littlefs_image.is_absolute()
+                    else ROOT / args.littlefs_image)
+        lfs_image = read_bin(lfs_path)
+        if len(lfs_image) != lfs_part.size:
+            raise SystemExit(
+                f"LittleFS image {len(lfs_image)} bytes does not match "
+                f"partition size 0x{lfs_part.size:X}"
+            )
+        lfs_source = lfs_path.relative_to(ROOT).as_posix()
+    else:
+        lfs_image = make_empty_littlefs(lfs_part.size)
+        lfs_source = "generated: formatted, empty"
+
+    nvs_image = None
+    if args.nvs_image:
+        if not nvs_part:
+            raise SystemExit("partitions.csv has no nvs partition")
+        nvs_path = (args.nvs_image if args.nvs_image.is_absolute()
+                    else ROOT / args.nvs_image)
+        raw = read_bin(nvs_path)
+        if len(raw) > nvs_part.size:
+            raise SystemExit(
+                f"NVS image {len(raw)} bytes exceeds partition "
+                f"0x{nvs_part.size:X}"
+            )
+        nvs_image = raw + bytes([PAD_BYTE]) * (nvs_part.size - len(raw))
 
     sections = [
         Section("bootloader", 0x0, read_bin(bootloader_path),
@@ -216,14 +256,19 @@ def main() -> int:
                 app_path.relative_to(ROOT).as_posix()),
         Section("font", font_part.offset, font_image,
                 FONT_IMAGE.relative_to(ROOT).as_posix()),
-        Section("littlefs", lfs_part.offset, lfs_image,
-                "generated: formatted, empty"),
+        Section("littlefs", lfs_part.offset, lfs_image, lfs_source),
     ]
+    if nvs_image is not None:
+        sections.append(Section("nvs", nvs_part.offset, nvs_image,
+                                (args.nvs_image if args.nvs_image.is_absolute()
+                                 else ROOT / args.nvs_image)
+                                .relative_to(ROOT).as_posix()))
     sections.sort(key=lambda s: s.offset)
 
-    if len(sections[2].data) > app_part.size:
+    factory_section = next(s for s in sections if s.name == "factory")
+    if len(factory_section.data) > app_part.size:
         raise SystemExit(
-            f"app image {len(sections[2].data)} bytes exceeds factory "
+            f"app image {len(factory_section.data)} bytes exceeds factory "
             f"partition 0x{app_part.size:X}"
         )
 
@@ -262,22 +307,26 @@ def main() -> int:
     written = output.read_bytes()
     if len(written) != flash_size:
         raise SystemExit(f"wrote {len(written)} bytes, expected {flash_size}")
-    if written[0x9000:0xF000] != bytes([PAD_BYTE]) * 0x6000:
-        raise SystemExit("NVS region is not blank")
+    if nvs_image is None and nvs_part:
+        nvs_blank = written[nvs_part.offset:nvs_part.offset + nvs_part.size]
+        if nvs_blank != bytes([PAD_BYTE]) * nvs_part.size:
+            raise SystemExit("NVS region is not blank")
 
     for section in sections:
         if written[section.offset:section.end] != section.data:
             raise SystemExit(f"readback mismatch for {section.name}")
 
-    if written[0x10000] != 0xE9:
-        raise SystemExit("factory image has no ESP image magic at 0x10000")
+    if written[app_part.offset] != 0xE9:
+        raise SystemExit(
+            f"factory image has no ESP image magic at 0x{app_part.offset:X}"
+        )
     if written[font_part.offset:font_part.offset + 4] != b"FONT":
         raise SystemExit("font partition has no FONT magic")
 
     lfs_entries = littlefs_entries(
         written[lfs_part.offset:lfs_part.offset + lfs_part.size]
     )
-    if lfs_entries != []:
+    if not args.littlefs_image and lfs_entries != []:
         raise SystemExit(f"littlefs partition is not empty: {lfs_entries}")
 
     manifest = {

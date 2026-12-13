@@ -36,12 +36,12 @@ ESP-IDF **v6.1.0**（`main/idf_component.yml` 要求 `>=6.1.0`）、LVGL 9.4.0�
 
 | 名称 | 类型 | 偏移 | 大小 |
 | --- | --- | --- | --- |
-| nvs | data/nvs | 0x009000 | 24 KB |
-| phy_init | data/phy | 0x00F000 | 4 KB |
-| factory | app | 0x010000 | 4 MB |
-| font | data/0x40 | 0x410000 | 8 MB |
-| coredump | data/coredump | 0xC10000 | 128 KB |
-| littlefs | data/littlefs | 0xC30000 | 3904 KB |
+| nvs | data/nvs | 0x009000 | 28 KB |
+| coredump | data/coredump | 0x010000 | 128 KB |
+| littlefs | data/littlefs | 0x030000 | 2880 KB |
+| factory | app/factory | 0x300000 | 3 MB |
+| app | app/ota_0 | 0x600000 | 2 MB |
+| font | data/0x40 | 0x800000 | 8 MB |
 
 ## 目录结构
 

@@ -14,11 +14,27 @@
 extern "C" {
 #endif
 
-/* Secondary mono bass-shaker DAC on I2S1.  The DSP path runs on core 1:
- * stereo PCM -> mono average -> 16-bit -> low-pass IIR -> gain -> DAC2. */
+/* Secondary mono DAC on I2S1.  It can either reproduce the low-passed bass
+ * of the music or act as a haptic driver for a linear motor. */
 esp_err_t pod_dac2_init(void);
 
+typedef enum {
+    POD_DAC2_MODE_BASS = 0,
+    POD_DAC2_MODE_TOUCH = 1,
+} pod_dac2_mode_t;
+
+typedef enum {
+    POD_DAC2_HAPTIC_PRESS = 0, /* short click when a touch starts */
+    POD_DAC2_HAPTIC_TICK = 1,  /* encoder-like detent while a list scrolls */
+} pod_dac2_haptic_t;
+
 void pod_dac2_set_enabled(bool enabled);
+void pod_dac2_set_mode(pod_dac2_mode_t mode);
+pod_dac2_mode_t pod_dac2_get_mode(void);
+
+/* Queue one haptic effect.  No-op unless DAC2 is enabled and the mode is
+ * POD_DAC2_MODE_TOUCH; each effect has its own rate limit. */
+void pod_dac2_haptic_play(pod_dac2_haptic_t effect);
 void pod_dac2_set_filter(bool enabled);
 void pod_dac2_set_cutoff_hz(uint16_t hz);
 void pod_dac2_set_gain_db(int db);

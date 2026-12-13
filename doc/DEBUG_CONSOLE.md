@@ -36,10 +36,12 @@
 ## Flash layout
 
 ```text
-factory   app       0x010000  4 MB
-font      data 0x40 0x410000  8 MB
-coredump  data     0xC10000  128 KB
-littlefs  data     0xC30000  3904 KB (all remaining flash)
+nvs       data nvs   0x009000  28 KB
+coredump  data      0x010000  128 KB
+littlefs  data      0x030000  2880 KB
+factory   app       0x300000  3 MB
+app       app       0x600000  2 MB (sideload)
+font      data 0x40 0x800000  8 MB
 ```
 
 
@@ -69,6 +71,7 @@ pod>
 | `heapdump [internal\|spiram\|dma\|caps]` | Detailed heap info |
 | `tasklist` / `tasks` | Task list with stack and core columns (`vTaskList`) |
 | `taskload [seconds]` | CPU load table over a sampling window |
+| `i2sstat [seconds]` | I2S DMA queue fill, underrun/overflow and write-backpressure counters |
 | `backtrace` | Current task backtrace |
 | `backtrace_all` | All task backtraces |
 | `espreg -r <addr>` | Read a 32-bit register, optional `-bit <bit>` |
@@ -129,7 +132,7 @@ The command output follows `D:\LiClock-self-use\src\Serial_cmd.cpp`:
 - `ls`, `cat`, `stat`, and `df` operate through VFS. `/sdcard` and `/littlefs`
   only appear after the storage layer mounts them; the storage layer is not
   wired into this bring-up build yet.
-- Coredump is stored in the `coredump` partition (128 KB at `0xC10000`).
+- Coredump is stored in the `coredump` partition (128 KB at `0x010000`).
   A full flash (`idf.py flash`) is required once to install the new bootloader
   and partition table; an app-only flash will not create that partition.
   The full flash replaces the old custom multi-app layout (app0..app3/UAC), so
